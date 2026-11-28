@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -36,8 +37,9 @@ from studio.pipeline.worker import Worker
 app = typer.Typer(
     add_completion=False,
     help=(
-        "AI Studio — Phase 3 (demo pipeline on mocks incl. the local audio engine; "
-        "operator-gated paid LLM subset)."
+        "AI Studio — Phase 5 (s9 animatic, s11 assembly, s12 render QC, s13 export, "
+        "s14 bible proposals, s15 publish/purge; mock demo by default, paid paths "
+        "are operator-gated)."
     ),
 )
 db_app = typer.Typer(help="Database commands.")
@@ -56,6 +58,28 @@ app.add_typer(narration_app, name="narration")
 app.add_typer(library_app, name="library")
 app.add_typer(tts_app, name="tts")
 app.add_typer(audio_app, name="audio")
+encode_app = typer.Typer(help="Encoder utilities (probe).")
+app.add_typer(encode_app, name="encode")
+render_app = typer.Typer(
+    help="Final render utilities (rebuild is free: it never re-pays a provider).",
+    no_args_is_help=True,
+)
+app.add_typer(render_app, name="render")
+publish_app = typer.Typer(
+    help="Publish marker (S15): an export becomes a fact only when it is marked.",
+    no_args_is_help=True,
+)
+app.add_typer(publish_app, name="publish")
+purge_app = typer.Typer(
+    help="Purge (S15): plan is free, run deletes, gc cleans orphans. Dry run by default.",
+    no_args_is_help=True,
+)
+app.add_typer(purge_app, name="purge")
+bible_app = typer.Typer(
+    help="Series Bible proposals (S14). Accepting one bumps the bible version.",
+    no_args_is_help=True,
+)
+app.add_typer(bible_app, name="bible")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -87,6 +111,45 @@ def _run_async(coro: Coroutine[Any, Any, T]) -> T:
 def _fail(message: str) -> NoReturn:
     err_console.print(f"[red]error:[/red] {message}")
     raise typer.Exit(code=1)
+
+
+def _deliverable_by_key(
+    repos: StudioRepos, run: Any, key: str
+) -> str | None:
+    """Resolve a deliverable by id, language code or channel id."""
+    episode_id = getattr(run, "episode_id", None)
+    if not episode_id:
+        return None
+    deliverables = repos.content.list_deliverables(episode_id)
+    for row in deliverables:
+        if row.id == key:
+            return row.id
+    for row in deliverables:
+        if row.language == key:
+            return row.id
+    for row in deliverables:
+        if row.channel_id == key:
+            return row.id
+    return None
+
+
+def _flag_present(name: str) -> bool:
+    """True when ``name`` was passed on the command line (typer default aside)."""
+    return any(arg == name or arg.startswith(f"{name}=") for arg in sys.argv[1:])
+
+
+def _render_rows(repos: StudioRepos, run_id: str, deliverable_id: str | None) -> list[str]:
+    """Stage-run ids for S11/S12 of ``deliverable_id`` (or every deliverable)."""
+    out: list[str] = []
+    for row in repos.pipeline.list_stage_runs(run_id):
+        if row.stage not in ("s11_assemble", "s12_render_qc"):
+            continue
+        if row.subject_scope != "deliverable":
+            continue
+        if deliverable_id is not None and row.subject_id != deliverable_id:
+            continue
+        out.append(row.id)
+    return out
 
 
 # ==================================================================
@@ -492,6 +555,48 @@ def _llm_live_rows() -> list[tuple[str, str, str]]:
     return rows
 
 
+def _config_note_rows() -> list[tuple[str, str, str]]:
+    """H5.1: one INFO row per deprecated-but-accepted settings key."""
+    from studio.config.settings import deprecated_settings_in_file
+
+    path = _home() / "configs" / "settings.yaml"
+    keys = deprecated_settings_in_file(path)
+    if not keys:
+        return []
+    from studio.config.settings import _DEPRECATED_SETTINGS
+
+    return [
+        (
+            f"{key} (deprecated)",
+            "INFO",
+            _DEPRECATED_SETTINGS[key],
+        )
+        for key in keys
+    ]
+
+
+def _audit_config_notes() -> None:
+    """Write one audit row per accepted deprecated key (never fatal)."""
+    try:
+        config = load_all(_home())
+    except Exception:
+        return
+    if not config.config_notes:
+        return
+    try:
+        _, db, _clock, _ids, repos = _connect()
+        migrate(db)
+        for note in config.config_notes:
+            repos.audit.append(
+                actor="config",
+                entity="config:settings.yaml",
+                event="config_deprecated_key_ignored",
+                payload={"note": note},
+            )
+    except Exception:
+        return
+
+
 @app.command()
 def doctor(
     llm: bool = typer.Option(
@@ -501,6 +606,7 @@ def doctor(
     ),
 ) -> None:
     """Environment checks. NEVER fails on the NVENC probe."""
+    _audit_config_notes()
     checks: list[tuple[str, str, str]] = []  # name, status, detail
 
     version = sys.version_info
@@ -579,6 +685,9 @@ def doctor(
     # chain_mode, placeholder endpoints.
     checks.extend(_media_doctor_rows(missing_filters))
 
+    # H5.1: deprecated settings are accepted-and-ignored, never silent.
+    checks.extend(_config_note_rows())
+
     # Phase 2: both LLM registry entries must be verified (dates shown).
     checks.extend(_llm_registry_rows())
     if llm:
@@ -621,6 +730,42 @@ def doctor(
             detail = f"probe failed: {exc}"
     checks.append(("NVENC h264 probe (informational)", nvenc, detail))
 
+    # Phase 5 §D: which encoder S11 will actually use, and why. Informational
+    # only — a fallback to x264 is a valid outcome, never a failed doctor.
+    if ffmpeg:
+        try:
+            from studio.video.encoders import SubprocessProbeRunner, driver_string
+            from studio.video.encoders import resolve_encoder as _resolve_encoder
+            from studio.video.ffmpeg import ffmpeg_version as _ffmpeg_version
+
+            settings = load_all(_home()).settings
+            resolution = asyncio.run(
+                _resolve_encoder(
+                    settings,
+                    SubprocessProbeRunner(),
+                    geometries=[(settings.render.fps, settings.render.fps)],
+                    cache_path=Path(settings.paths.home)
+                    / settings.encode.probe.cache_file,
+                    ffmpeg_version=".".join(str(p) for p in asyncio.run(_ffmpeg_version())),
+                    driver=driver_string(),
+                )
+            )
+            checks.append(
+                (
+                    "encoder selection (Phase 5)",
+                    "INFO",
+                    f"{resolution.profile.name} ({resolution.reason})",
+                )
+            )
+        except Exception as exc:
+            checks.append(
+                (
+                    "encoder selection (Phase 5)",
+                    "WARN",
+                    f"could not resolve: {str(exc)[:160]}",
+                )
+            )
+
     home = _home()
     try:
         probe_dir = home / "data"
@@ -632,19 +777,117 @@ def doctor(
     except OSError as exc:
         checks.append((f"write access to {home / 'data'}", "FAIL", str(exc)))
 
+    # Phase 5 §N: export root writable, free disk, presets vs channels,
+    # retention settings, leftover export scratch.
+    checks.extend(_phase5_doctor_rows())
+
     table = Table(title="studio doctor")
     table.add_column("check")
     table.add_column("status")
     table.add_column("detail")
     failures = 0
     for name, status, detail in checks:
-        style = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}[status]
+        style = {"PASS": "green", "WARN": "yellow", "FAIL": "red", "INFO": "cyan"}[status]
         table.add_row(name, f"[{style}]{status}[/{style}]", detail)
         if status == "FAIL":
             failures += 1
     console.print(table)
     if failures:
         raise typer.Exit(code=1)
+
+
+def _phase5_doctor_rows() -> list[tuple[str, str, str]]:
+    """Doctor rows added by Phase 5 (§N): export, disk, presets, retention, scratch."""
+    import shutil as _shutil
+
+    rows: list[tuple[str, str, str]] = []
+    try:
+        app_config = load_all(_home())
+        settings = app_config.settings
+    except Exception as exc:
+        return [("phase 5 settings", "FAIL", str(exc)[:200])]
+
+    # 1. export root writable (the final root, and the draft root's parent).
+    for label, path in (
+        ("export.root", Path(settings.paths.home) / settings.export.root),
+        ("export.draft_root", Path(settings.paths.home) / settings.export.draft_root),
+    ):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / ".doctor-write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            rows.append((f"{label} writable", "PASS", str(path)))
+        except OSError as exc:
+            rows.append((f"{label} writable", "FAIL", f"{path}: {exc}"))
+
+    # 2. free disk where renders land (warn under 5 GB, fail under 1 GB).
+    try:
+        usage = _shutil.disk_usage(Path(settings.paths.home))
+        free_gb = usage.free / 1024**3
+        status = "PASS" if free_gb >= 5 else ("WARN" if free_gb >= 1 else "FAIL")
+        rows.append(("free disk (renders/exports)", status, f"{free_gb:.1f} GB free"))
+    except OSError as exc:  # pragma: no cover - platform dependent
+        rows.append(("free disk (renders/exports)", "WARN", str(exc)[:160]))
+
+    # 3. presets vs channels: every channel key must have a matching preset.
+    try:
+        channels = set(app_config.channels.channels)
+        missing = sorted(channels - set(app_config.presets.channels))
+        extra = sorted(set(app_config.presets.channels) - channels)
+        if missing or extra:
+            rows.append(
+                (
+                    "presets vs channels",
+                    "FAIL",
+                    f"missing presets: {missing}; stale presets: {extra}",
+                )
+            )
+        else:
+            rows.append(
+                ("presets vs channels", "PASS", f"{len(channels)} channel keys, 4 presets")
+            )
+    except Exception as exc:
+        rows.append(("presets vs channels", "FAIL", str(exc)[:160]))
+
+    # 4. retention sanity: a raw window of 0 days purges everything on day one.
+    retention = settings.retention
+    small = [
+        name
+        for name, value in (
+            ("keep_raw_clips_days", retention.keep_raw_clips_days),
+            ("keep_narration_audio_days", retention.keep_narration_audio_days),
+            ("rejected_attempt_days", retention.rejected_attempt_days),
+        )
+        if int(value) < 1
+    ]
+    rows.append(
+        (
+            "retention windows",
+            "WARN" if small else "PASS",
+            f"raw clips {retention.keep_raw_clips_days}d, narration "
+            f"{retention.keep_narration_audio_days}d, rejected attempts "
+            f"{retention.rejected_attempt_days}d"
+            + (f" (zero: {', '.join(small)})" if small else ""),
+        )
+    )
+
+    # 5. leftover export scratch from a crashed run.
+    leftovers: list[str] = []
+    for root in (
+        Path(settings.paths.home) / settings.export.root,
+        Path(settings.paths.home) / settings.export.draft_root,
+    ):
+        if root.is_dir():
+            leftovers.extend(str(path) for path in root.rglob(".tmp-*") if path.is_dir())
+    rows.append(
+        (
+            "leftover export .tmp-* dirs",
+            "WARN" if leftovers else "PASS",
+            f"{len(leftovers)} leftover (removed by the next export)" if leftovers else "none",
+        )
+    )
+    return rows
 
 
 @db_app.command("migrate")
@@ -978,13 +1221,99 @@ def gates_list(run_id: str | None = typer.Option(None, "--run", help="Filter by 
 def gates_approve(
     gate_id: str = typer.Argument(...),
     note: str | None = typer.Option(None, "--note"),
+    checklist_file: str | None = typer.Option(
+        None, "--checklist-file", help="JSON file with the G3 audience checklist."
+    ),
+    reviewed_full_render: bool | None = typer.Option(
+        None, "--reviewed-full-render", help="G3: I watched the whole render."
+    ),
+    made_for_kids: bool | None = typer.Option(
+        None, "--made-for-kids/--not-made-for-kids",
+        help="G3: audience declaration (required in the final profile).",
+    ),
+    ai_disclosure: bool = typer.Option(
+        True, "--ai-disclosure/--no-ai-disclosure", help="G3: AI disclosure."
+    ),
+    third_party_ip: bool | None = typer.Option(
+        None, "--third-party-ip/--no-third-party-ip",
+        help="G3: third-party IP confirmed clear.",
+    ),
+    licenses: bool | None = typer.Option(
+        None, "--licenses/--no-licenses", help="G3: every cue is licensed."
+    ),
 ) -> None:
-    """Approve a pending gate; the run continues."""
+    """Approve a pending gate; the run continues.
+
+    A G3 (final cut) approval must carry the audience checklist: either
+    `--checklist-file checklist.json` or the individual flags. In the final
+    profile every item is mandatory and machine-filled values are refused.
+    """
     _, _, clock, ids, repos = _connect()
     dag = _dag_for_gate(repos, gate_id)
     service = GateService(_, repos, clock, dag, ids)
+    checklist: dict[str, object] | None = None
+    gate_row = repos.gates.get(gate_id)
+    is_g3 = gate_row is not None and gate_row.gate == "G3_FINAL_CUT"
+    if checklist_file is not None and not is_g3:
+        _fail("--checklist-file only applies to a G3_FINAL_CUT gate")
+    if checklist_file is not None:
+        checklist_path = Path(checklist_file)
+        try:
+            loaded = json.loads(checklist_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            _fail(f"cannot read {checklist_path}: {exc}")
+        except ValueError as exc:
+            _fail(f"{checklist_path} is not valid JSON: {exc}")
+        if not isinstance(loaded, dict):
+            _fail(f"{checklist_path} must contain a JSON object")
+        checklist = {str(k): v for k, v in loaded.items()}
+    flag_values_given = any(
+        value is not None
+        for value in (
+            reviewed_full_render,
+            made_for_kids,
+            third_party_ip,
+            licenses,
+        )
+    )
+    flag_values: dict[str, object] = {
+        "reviewed_full_render": reviewed_full_render,
+        "audience_made_for_kids": made_for_kids,
+        "third_party_ip_confirmed": third_party_ip,
+        "licenses_confirmed": licenses,
+    }
+    if is_g3:
+        merged = dict(checklist or {})
+        for key, value in flag_values.items():
+            if value is not None:
+                merged[key] = value
+        disclosure_given = "--no-ai-disclosure" in sys.argv or _flag_present(
+            "--ai-disclosure"
+        )
+        if disclosure_given:
+            merged["ai_disclosure"] = ai_disclosure
+        profile = "final"
+        if gate_row is not None:
+            run_row = repos.pipeline.get_run(gate_row.run_id)
+            profile = run_row.profile if run_row is not None else "final"
+        if (
+            profile == "final"
+            and checklist_file is None
+            and not any(value is not None for value in flag_values.values())
+            and not disclosure_given
+        ):
+            _fail(
+                "a final G3 approval needs the audience checklist: pass "
+                "--checklist-file checklist.json or the individual flags"
+            )
+        if profile != "final" and checklist_file is None and not flag_values_given:
+            # Sandbox/draft: omitted items are stored as `"auto"` markers, which
+            # S13 and the final profile both refuse later.
+            checklist = None
+        else:
+            checklist = dict(merged)
     try:
-        service.approve(gate_id, note)
+        service.approve(gate_id, note, checklist=checklist)
     except StudioError as exc:
         _fail(str(exc))
     _hint = " --production" if _is_text_gate(repos, gate_id) else ""
@@ -994,22 +1323,651 @@ def gates_approve(
 @gates_app.command("reject")
 def gates_reject(
     gate_id: str = typer.Argument(...),
-    shot: str = typer.Option(..., "--shot", help="Shot id to reject."),
+    shot: str | None = typer.Option(None, "--shot", help="Shot id to reject."),
+    shots: str | None = typer.Option(
+        None, "--shots", help="Comma-separated shot numbers, e.g. 3,7 (G2)."
+    ),
+    all_shots: bool = typer.Option(False, "--all", help="Reject every shot (shows cost)."),
     prompt: str | None = typer.Option(None, "--prompt", help="Edited prompt for the next attempt."),
     note: str | None = typer.Option(None, "--note"),
+    reason: str | None = typer.Option(None, "--reason", help="Alias of --note."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm the paid regeneration."),
+    deliverable: str | None = typer.Option(
+        None, "--deliverable", help="G3: reject this deliverable's render (free rebuild)."
+    ),
 ) -> None:
-    """Reject a shot's output at a gate; the stage re-executes."""
-    _, db, clock, ids, repos = _connect()
+    """Reject output at a gate; the stage re-executes.
+
+    G2 accepts shot numbers (`--shots 3,7`) or `--all`; both show the expected
+    keyframe cost and require `--yes`, because only those shots are re-paid.
+
+    G3 takes `--deliverable KEY --reason ...`: it re-runs the *free* assembly
+    and QC for that deliverable, so the next G3 round binds to a new render sha.
+    """
+    config, db, clock, ids, repos = _connect()
     dag = _dag_for_gate(repos, gate_id)
     service = GateService(db, repos, clock, dag, ids)
+    note = note or reason
+    rejections = []
+    if shot:
+        rejections.append(ShotRejection(shot_id=shot, edited_prompt=prompt))
+    if shots or all_shots:
+        gate = repos.gates.get(gate_id)
+        run = repos.pipeline.get_run(gate.run_id) if gate is not None else None
+        if gate is None or run is None or not run.episode_id:
+            _fail(f"gate {gate_id} has no resolvable run/episode")
+        targets = _reject_shot_rows(repos, run.episode_id, shots, all_shots)
+        if not targets:
+            _fail("no shots matched")
+        engine = Engine(
+            db=db, repos=repos, dag=dag, clock=clock, config=config, ids=ids,
+            llm_subset_only=False,
+        )
+        from studio.pipeline.panel import gate_panel, keyframe_reject_cost
+
+        ctx = engine.context_for(run.id)
+        cost = keyframe_reject_cost(ctx, [row.id for row in targets])
+        console.print(
+            f"rejecting {len(targets)} shot(s): "
+            + ", ".join(str(row.shot_no) for row in targets)
+        )
+        if cost["available"]:
+            with_retries = musd_to_usd(int(cost["with_retries_musd"] or 0))
+            first_pass = musd_to_usd(int(cost["first_pass_musd"] or 0))
+            console.print(
+                f"expected keyframe cost: {with_retries:.4f} USD "
+                f"(first pass {first_pass:.4f} USD)"
+            )
+        else:
+            console.print("[yellow]cost not computable offline for every shot[/yellow]")
+        if not yes:
+            _fail("rejecting shots re-pays their keyframes; re-run with --yes")
+        rejections.extend(
+            ShotRejection(shot_id=row.id, edited_prompt=prompt) for row in targets
+        )
+        _ = gate_panel  # panel is what `gates show` renders from the same context
+    if deliverable is not None:
+        gate = repos.gates.get(gate_id)
+        if gate is None or gate.gate != "G3_FINAL_CUT":
+            _fail("--deliverable only applies to a G3_FINAL_CUT gate")
+        run = repos.pipeline.get_run(gate.run_id)
+        if run is None:
+            _fail(f"gate {gate_id} has no run")
+        resolved = _deliverable_by_key(repos, run, deliverable)
+        if resolved is None:
+            _fail(f"unknown deliverable {deliverable!r} for run {run.id}")
+        deliverable = resolved
+        if not note:
+            _fail("a G3 rejection needs --reason so the rebuild has a record")
+    if not rejections and deliverable is None:
+        _fail(
+            "nothing to reject: pass --shot <id>, --shots 3,7, --all or --deliverable KEY"
+        )
     try:
-        service.request_changes(gate_id, note, [ShotRejection(shot_id=shot, edited_prompt=prompt)])
+        service.request_changes(gate_id, note, rejections, deliverable_id=deliverable)
     except StudioError as exc:
         _fail(str(exc))
     _hint = " --production" if _is_text_gate(repos, gate_id) else ""
     console.print(
         f"gate {gate_id} marked changes_requested; next: studio worker --until-idle{_hint}"
     )
+
+
+def _reject_shot_rows(  # type: ignore[no-untyped-def]
+    repos, episode_id: str, shots: str | None, all_shots: bool
+) -> list[Any]:
+    """Resolve `--shots 3,7` (shot numbers) or `--all` for this episode."""
+    tracks = repos.content.list_tracks(episode_id)
+    rows = [shot for track in tracks for shot in repos.content.shots_for_track(track.id)]
+    if all_shots:
+        return rows
+    wanted: set[int] = set()
+    for chunk in (shots or "").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        try:
+            wanted.add(int(chunk))
+        except ValueError:
+            _fail(f"--shots expects shot numbers, got {chunk!r}")
+    missing = wanted - {row.shot_no for row in rows}
+    if missing:
+        _fail(f"unknown shot number(s): {', '.join(str(n) for n in sorted(missing))}")
+    return [row for row in rows if row.shot_no in wanted]
+
+
+# ======================================================================
+# bible proposals (S14)
+# ======================================================================
+
+
+def _episode_run(repos: StudioRepos, episode_id: str) -> str | None:
+    """The most recent run for an episode (a proposal needs a run context)."""
+    runs = [run for run in repos.pipeline.list_runs() if run.episode_id == episode_id]
+    return runs[-1].id if runs else None
+
+
+@bible_app.command("proposals")
+def bible_proposals_list(
+    episode: str | None = typer.Option(None, "--episode", help="Filter by episode id."),
+    status: str | None = typer.Option(None, "--status", help="pending|accepted|rejected|stale"),
+) -> None:
+    """List bible proposals (never applies anything)."""
+    _config, db, _clock, _ids, repos = _connect()
+    migrate(db)
+    if episode is not None:
+        rows = repos.proposals.list_for_episode(episode, status=status)
+    else:
+        sql = "SELECT * FROM bible_proposals"
+        params: list[object] = []
+        if status is not None:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at, rowid"
+        rows = [
+            _proposal_row(row) for row in db.connect().execute(sql, params).fetchall()
+        ]
+    table = Table(title="bible proposals")
+    for column in ("id", "episode", "base", "status", "facts", "created"):
+        table.add_column(column)
+    for row in rows:
+        payload = json.loads(row.proposal_json or "{}")
+        facts = sum(len(value) for value in payload.values() if isinstance(value, list))
+        table.add_row(
+            row.id,
+            row.episode_id,
+            str(row.base_bible_version),
+            row.status,
+            str(facts),
+            row.created_at,
+        )
+    console.print(table)
+
+
+def _proposal_row(row: Any) -> Any:
+    from studio.domain.models import BibleProposalRow
+
+    return BibleProposalRow.model_validate(dict(row))
+
+
+@bible_app.command("show")
+def bible_proposals_show(
+    proposal_id: str = typer.Argument(..., help="Proposal id."),
+) -> None:
+    """Print one proposal, with its evidence, as stored."""
+    _config, db, _clock, _ids, repos = _connect()
+    migrate(db)
+    row = repos.proposals.get(proposal_id)
+    if row is None:
+        _fail(f"unknown proposal {proposal_id}")
+    console.print(
+        f"[bold]proposal[/bold] {row.id}  status={row.status}  "
+        f"base_bible_version={row.base_bible_version}  episode={row.episode_id}"
+    )
+    console.print(row.proposal_json)
+
+
+@bible_app.command("accept")
+def bible_proposals_accept(
+    proposal_id: str = typer.Argument(..., help="Proposal id."),
+    note: str = typer.Option("", "--note", help="Why it was accepted (audited)."),
+) -> None:
+    """Apply a pending proposal as a new bible version (refuses a stale base)."""
+    from studio.bible.proposal import accept_proposal
+    from studio.domain.errors import ProposalStale
+
+    config, db, clock, ids, repos = _connect()
+    migrate(db)
+    row = repos.proposals.get(proposal_id)
+    if row is None:
+        _fail(f"unknown proposal {proposal_id}")
+    run_id = _episode_run(repos, row.episode_id)
+    if run_id is None:
+        _fail(f"episode {row.episode_id} has no run; cannot build a context")
+    ctx = _run_context(config, db, clock, ids, repos, run_id)
+    try:
+        result = accept_proposal(ctx, proposal_id, actor=f"operator:{note[:80]}")
+    except ProposalStale as exc:
+        _fail(str(exc))
+    except StudioError as exc:
+        _fail(str(exc))
+    console.print(
+        f"accepted {result['proposal_id']}: bible is now v{result['version']}"
+        f" ({'new version' if result['created'] else 'unchanged content'})"
+    )
+
+
+@bible_app.command("reject")
+def bible_proposals_reject(
+    proposal_id: str = typer.Argument(..., help="Proposal id."),
+    reason: str = typer.Option("", "--reason", help="Why it was rejected (audited)."),
+) -> None:
+    """Reject a pending proposal; the bible is untouched."""
+    from studio.bible.proposal import reject_proposal
+
+    config, db, clock, ids, repos = _connect()
+    migrate(db)
+    row = repos.proposals.get(proposal_id)
+    if row is None:
+        _fail(f"unknown proposal {proposal_id}")
+    run_id = _episode_run(repos, row.episode_id)
+    ctx = _run_context(config, db, clock, ids, repos, run_id or "")
+    result = reject_proposal(ctx, proposal_id, reason=reason)
+    console.print(f"rejected {result['proposal_id']}")
+
+
+@bible_app.command("propose")
+def bible_propose(
+    episode: str = typer.Argument(..., help="Episode id."),
+    regenerate: bool = typer.Option(
+        False, "--regenerate", help="Spend on a fresh call instead of the cached one."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Confirmed: this action spends money."),
+) -> None:
+    """Ask the model for one bible proposal (paid; never auto-applied)."""
+    from studio.bible.proposal import estimate_cost, propose
+
+    config, db, clock, ids, repos = _connect()
+    migrate(db)
+    if repos.content.get_episode(episode) is None:
+        _fail(f"unknown episode {episode}")
+    run_id = _episode_run(repos, episode)
+    if run_id is None:
+        _fail(f"episode {episode} has no run; start one before proposing")
+    ctx = _run_context(config, db, clock, ids, repos, run_id)
+    musd, detail = estimate_cost(ctx)
+    console.print(f"bible proposal: {detail}")
+    cached_note = "" if regenerate else " (a resume of the same nonce is a cache hit)"
+    console.print(f"worst-case cost: ${musd_to_usd(musd):.4f}{cached_note}")
+    if not yes:
+        _fail("aborted (nothing spent) — re-run with --yes to proceed")
+    result = _run_async(propose(ctx, regenerate=regenerate))
+    console.print(
+        f"proposal {result['proposal_id']} ({result['facts']} facts, "
+        f"base v{result['base_bible_version']}) — pending operator review"
+    )
+
+
+def _run_context(
+    config: AppConfig,
+    db: Database,
+    clock: SystemClock,
+    ids: UlidIds,
+    repos: StudioRepos,
+    run_id: str,
+) -> Any:
+    """A RunContext for a CLI action that needs the gateway (never a stage run)."""
+    engine = Engine(
+        db=db, repos=repos, dag=_dag_for_run(repos, run_id), clock=clock,
+        config=config, ids=ids, llm_subset_only=False,
+    )
+    return engine.context_for(run_id)
+
+
+# ======================================================================
+# publish marker + purge (S15)
+# ======================================================================
+
+
+@publish_app.command("mark")
+def publish_mark(
+    deliverable_id: str = typer.Argument(..., help="Deliverable id."),
+    url: str = typer.Option(..., "--url", help="Public URL the deliverable was published to."),
+    published_at: str | None = typer.Option(
+        None, "--published-at", help="ISO-8601 timestamp (default: now)."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Confirmed: this writes the published state."),
+) -> None:
+    """Record that a deliverable was published (needs a prior export)."""
+    from studio.retention.publish import mark_published
+
+    _config, db, clock, _ids, repos = _connect()
+    migrate(db)
+    if not yes:
+        _fail("aborted (nothing written) — re-run with --yes to record the publication")
+    try:
+        result = mark_published(
+            repos, deliverable_id=deliverable_id, url=url, published_at=published_at, clock=clock
+        )
+    except StudioError as exc:
+        _fail(str(exc))
+    console.print(
+        f"published {result['deliverable_id']} at {result['published_at']} -> {result['url']}"
+    )
+    if result["episode_published"]:
+        console.print(
+            f"[green]episode {result['episode_id']} is now published[/green]: "
+            "paid stages are closed, free stages (a re-export) still run"
+        )
+
+
+def _purge_plan_table(plan: Any) -> Table:
+    table = Table(title=f"purge plan — episode {plan.episode_id}")
+    table.add_column("class")
+    table.add_column("count", justify="right")
+    table.add_column("bytes", justify="right")
+    table.add_column("rule")
+    for row in plan.summary():
+        table.add_row(
+            str(row["class"]),
+            str(row["count"]),
+            f"{int(row['bytes']):,}",
+            "; ".join(str(rule) for rule in row["rules"])[:120],
+        )
+    table.add_row("[bold]total[/bold]", str(len(plan.items)), f"{plan.total_bytes:,}", "")
+    return table
+
+
+@purge_app.command("plan")
+def purge_plan_cmd(
+    episode: str = typer.Option(..., "--episode", help="Episode id."),
+) -> None:
+    """Show what a purge would delete for one episode. Deletes nothing."""
+    from studio.retention.plan import build_plan
+
+    config, db, clock, _ids, repos = _connect()
+    migrate(db)
+    try:
+        plan = build_plan(repos, db, episode_id=episode, settings=config.settings, clock=clock)
+    except StudioError as exc:
+        _fail(str(exc))
+    console.print(_purge_plan_table(plan))
+    reasons = ", ".join(
+        f"{name}={count}" for name, count in sorted(plan.protected_reasons.items())
+    )
+    console.print(f"protected: {plan.protected} asset(s) ({reasons or 'none'})")
+
+
+@purge_app.command("run")
+def purge_run_cmd(
+    episode: str = typer.Option(..., "--episode", help="Episode id."),
+    yes: bool = typer.Option(False, "--yes", help="Confirmed: this deletes files."),
+    allow_repay_purged: bool = typer.Option(
+        False,
+        "--allow-repay-purged",
+        help="Allow a future provider call to re-pay for a purged asset (audited).",
+    ),
+) -> None:
+    """Delete a published episode's purgeable assets (dry run unless --yes)."""
+    from studio.retention.plan import build_plan
+    from studio.retention.run import run_purge
+
+    config, db, clock, _ids, repos = _connect()
+    migrate(db)
+    try:
+        plan = build_plan(repos, db, episode_id=episode, settings=config.settings, clock=clock)
+    except StudioError as exc:
+        _fail(str(exc))
+    console.print(_purge_plan_table(plan))
+    if not yes:
+        result = run_purge(
+            repos, db, episode_id=episode, settings=config.settings, clock=clock, dry_run=True
+        )
+        console.print(
+            f"dry run: {len(result.deleted)} file(s), {result.deleted_bytes:,} bytes "
+            "would be deleted — re-run with --yes to delete"
+        )
+        return
+    if allow_repay_purged:
+        repos.audit.append(
+            actor="operator",
+            entity=f"episode:{episode}",
+            event="s15_purge_allow_repay",
+            payload={"note": "--allow-repay-purged acknowledged at purge time"},
+        )
+    try:
+        result = run_purge(
+            repos, db, episode_id=episode, settings=config.settings, clock=clock, dry_run=False
+        )
+    except StudioError as exc:
+        _fail(str(exc))
+    console.print(
+        f"deleted {len(result.deleted)} file(s), {result.deleted_bytes:,} bytes "
+        f"({', '.join(sorted({item.purge_class for item in result.deleted})) or 'nothing'})"
+    )
+    if result.newly_protected:
+        console.print(
+            f"[yellow]skipped {len(result.newly_protected)} asset(s) that became "
+            "protected while the plan was reviewed[/yellow]"
+        )
+    if result.missing:
+        console.print(f"already gone: {len(result.missing)} file(s) (resumable)")
+    if not result.ok:
+        console.print(
+            f"[red]locked, skipped: {len(result.skipped_locked)} file(s)[/red] "
+            "(a held handle; close the app and re-run)"
+        )
+        raise typer.Exit(code=1)
+
+
+@purge_app.command("gc")
+def purge_gc_cmd(
+    yes: bool = typer.Option(False, "--yes", help="Confirmed: this deletes orphans."),
+) -> None:
+    """Remove CAS orphans, data/tmp scratch and stale .tmp-* export directories."""
+    from studio.retention.run import run_gc
+
+    config, db, clock, _ids, repos = _connect()
+    migrate(db)
+    result = run_gc(
+        repos, db, settings=config.settings, clock=clock, dry_run=not yes
+    )
+    table = Table(title="purge gc" + (" (dry run)" if not yes else ""))
+    table.add_column("class")
+    table.add_column("candidates", justify="right")
+    table.add_column("removed", justify="right")
+    for key in result["candidates"]:
+        table.add_row(key, str(result["candidates"][key]), str(result["removed"][key]))
+    console.print(table)
+    if not yes:
+        console.print("dry run: nothing deleted — re-run with --yes to delete")
+
+
+@app.command()
+def export(
+    run_id: str = typer.Argument(..., help="Run id."),
+    deliverable: str | None = typer.Option(
+        None, "--deliverable", help="Deliverable key (id, language or channel)."
+    ),
+    override_commercial_use: bool = typer.Option(
+        False, "--override-commercial-use",
+        help="Write the export despite unverified commercial use (audited).",
+    ),
+    reason: str | None = typer.Option(None, "--reason", help="Why the override exists."),
+) -> None:
+    """Export every approved render of a run (free: no provider, no network).
+
+    Final-profile runs need G1, G0, G2 and G3 all approved against the current
+    snapshots; a draft/sandbox run writes under `export.draft_root` and records
+    the same blockers as `export_flags` in the sidecar.
+    """
+    if override_commercial_use and not (reason or "").strip():
+        _fail("--override-commercial-use requires --reason (it is audited)")
+    config, db, clock, ids, repos = _connect()
+    migrate(db)
+    run = repos.pipeline.get_run(run_id)
+    if run is None:
+        _fail(f"unknown run {run_id}")
+    target: str | None = None
+    if deliverable is not None:
+        target = _deliverable_by_key(repos, run, deliverable)
+        if target is None:
+            _fail(f"unknown deliverable {deliverable!r} for run {run_id}")
+    imports = _export_imports()
+    engine = Engine(
+        db=db, repos=repos, dag=_dag_for_run(repos, run_id), clock=clock,
+        config=config, ids=ids, llm_subset_only=False,
+    )
+    ctx = engine.context_for(run_id)
+    handler = imports["ExportHandler"](
+        override_commercial_use=override_commercial_use,
+        override_reason=reason if override_commercial_use else None,
+    )
+    subjects = handler.subjects(ctx)
+    if target is not None:
+        subjects = [subject for subject in subjects if subject.id == target]
+    if not subjects:
+        _fail("no deliverable to export for this run")
+    failures = 0
+    table = Table(title=f"export — {run_id}")
+    table.add_column("deliverable")
+    table.add_column("profile")
+    table.add_column("directory")
+    table.add_column("flags")
+    for subject in subjects:
+        try:
+            output = _run_async(handler.run(ctx, subject)).output
+        except StudioError as exc:
+            failures += 1
+            console.print(f"[red]{subject.id}[/red]: {exc}")
+            continue
+        flags = output.get("export_flags") or []
+        table.add_row(
+            subject.id,
+            str(output.get("profile")),
+            str(output.get("dir_path")),
+            ", ".join(str(flag.get("code")) for flag in flags) or "-",
+        )
+    console.print(table)
+    if failures:
+        raise typer.Exit(code=1)
+
+
+def _export_imports() -> dict[str, Any]:
+    """Lazy import so `--help` stays fast and cycles stay out of module import."""
+    from studio.export.stage import ExportHandler
+
+    return {"ExportHandler": ExportHandler}
+
+
+@render_app.command("rebuild")
+def render_rebuild(
+    run_id: str = typer.Argument(..., help="Run id."),
+    deliverable: str | None = typer.Option(
+        None, "--deliverable", help="Deliverable key (id, language or channel)."
+    ),
+) -> None:
+    """Invalidate S11 + S12 so the free assembly and render QC run again.
+
+    Only the render side is invalidated: conformed clips, the audio master and
+    every gate-input upstream of S11 stay intact, and no provider is called.
+    """
+    _, db, _clock, _ids, repos = _connect()
+    migrate(db)
+    run = repos.pipeline.get_run(run_id)
+    if run is None:
+        _fail(f"unknown run {run_id}")
+    target: str | None = None
+    if deliverable is not None:
+        target = _deliverable_by_key(repos, run, deliverable)
+        if target is None:
+            _fail(f"unknown deliverable {deliverable!r} for run {run_id}")
+    stage_run_ids = _render_rows(repos, run_id, target)
+    if not stage_run_ids:
+        _fail("no S11/S12 stage runs to invalidate")
+    repos.pipeline.mark_stale(stage_run_ids)
+    repos.pipeline.set_run_status(run_id, "running")
+    repos.jobs.enqueue(
+        kind="advance_run",
+        payload={"run_id": run_id},
+        dedupe_key=f"advance:{run_id}",
+    )
+    scope = target or "every deliverable"
+    console.print(
+        f"staled {len(stage_run_ids)} stage run(s) for {scope}; "
+        "next: studio worker --until-idle (free)"
+    )
+
+
+@gates_app.command("show")
+def gates_show(
+    gate_id: str = typer.Argument(...),
+    as_json: bool = typer.Option(False, "--json", help="Print the panel as JSON."),
+) -> None:
+    """Show the gate panel: estimates, spend, clip projection, caps, verdict."""
+    from studio.pipeline.panel import gate_panel
+
+    config, db, clock, ids, repos = _connect()
+    gate = repos.gates.get(gate_id)
+    if gate is None:
+        _fail(f"unknown gate {gate_id}")
+    dag = _dag_for_run(repos, gate.run_id)
+    engine = Engine(
+        db=db, repos=repos, dag=dag, clock=clock, config=config, ids=ids,
+        llm_subset_only=False,
+    )
+    try:
+        panel = gate_panel(engine.context_for(gate.run_id), gate_id)
+    except StudioError as exc:
+        _fail(str(exc))
+    if as_json:
+        console.print_json(json.dumps(panel, ensure_ascii=False, sort_keys=True))
+        return
+    verdict = str(panel["verdict"])
+    colour = {"ok": "green", "over_remaining_cap": "red"}.get(verdict, "yellow")
+    console.print(
+        f"gate [bold]{gate_id}[/bold] · {gate.gate} on {gate.stage} · round {gate.round}"
+        f" · status {gate.status} · verdict [{colour}]{verdict}[/{colour}]"
+    )
+    estimates = panel.get("estimates") or []
+    if estimates:
+        table = Table(title="S4 media estimate (USD, low / expected / high)")
+        for column in ("deliverable", "tts", "sheets", "keyframes", "video"):
+            table.add_column(column)
+        for entry in estimates:
+            buckets = entry["buckets"]
+            table.add_row(
+                str(entry["deliverable_id"])[:12],
+                *[
+                    "{:.4f} / {:.4f} / {:.4f}".format(
+                        musd_to_usd(int(buckets[name]["low_musd"] or 0)),
+                        musd_to_usd(int(buckets[name]["expected_musd"] or 0)),
+                        musd_to_usd(int(buckets[name]["high_musd"] or 0)),
+                    )
+                    for name in ("tts", "sheets", "keyframes", "video")
+                ],
+            )
+        console.print(table)
+    elif not panel.get("estimates_available", False):
+        console.print("[yellow]media estimate unavailable (unconfirmed model or price)[/yellow]")
+    spend = panel.get("spend") or {}
+    console.print(
+        f"spent to date: {musd_to_usd(int(spend.get('total_musd') or 0)):.4f} USD"
+    )
+    for row in spend.get("by_model") or []:
+        console.print(
+            f"  {row['capability']:<10} {row['model_key']:<28} calls={row['calls']:<4}"
+            f" spent={musd_to_usd(int(row['spent_musd'])):.4f}"
+            f" est={musd_to_usd(int(row['est_musd'])):.4f}"
+        )
+    projection = panel.get("clip_projection") or {}
+    console.print(
+        "clip projection: "
+        + (
+            "not computable (locked durations or price missing)"
+            if not projection.get("available")
+            else f"first pass {musd_to_usd(int(projection['first_pass_musd'] or 0)):.4f} USD,"
+            f" with retries {musd_to_usd(int(projection['with_retries_musd'] or 0)):.4f} USD"
+        )
+    )
+    for scope, cap in (panel.get("caps") or {}).items():
+        remaining = cap.get("remaining_musd")
+        cap_text = (
+            "none"
+            if cap.get("cap_musd") is None
+            else f"{musd_to_usd(int(cap['cap_musd'])):.4f}"
+        )
+        console.print(
+            f"  {scope:<8} cap="
+            + cap_text
+            + " remaining="
+            + ("n/a" if remaining is None else f"{musd_to_usd(int(remaining)):.4f}")
+        )
+    for entry in panel.get("drift") or []:
+        flag = "[yellow]WARN[/yellow]" if entry["warn"] else "ok"
+        console.print(
+            f"  drift {entry['bucket']}: {entry['drift_pct']:+.1f}% vs S4 baseline ({flag})"
+        )
 
 
 # ==================================================================
@@ -1302,11 +2260,13 @@ def _dag_for_run(repos: StudioRepos, run_id: str) -> Dag:
         rows = repos.pipeline.list_stage_runs(run_id)
     except Exception:  # diagnostics only; never block the operator
         rows = []
-    if any(row.stage in _TEXT_STAGES for row in rows):
-        from studio.pipeline.specs import production_specs
+    demo = _demo_specs_light()
+    demo_names = {spec.name for spec in demo}
+    if rows and all(row.stage in demo_names for row in rows):
+        return Dag(demo)
+    from studio.pipeline.specs import production_specs
 
-        return Dag(production_specs())
-    return Dag(_demo_specs_light())
+    return Dag(production_specs())
 
 
 def _is_text_gate(repos: StudioRepos, gate_id: str) -> bool:
@@ -2067,11 +3027,18 @@ def shot_regenerate(
         row.id
         for row in repos.pipeline.list_stage_runs(run_id)
         if row.stage in stages_to_stale
-        and row.status in ("succeeded", "pending", "running", "stale")
+        and row.status in ("succeeded", "pending", "running", "stale", "failed")
         and subjects_related(anchor, subject_from_stage_run(row))
     ]
-    if affected:
-        repos.pipeline.mark_stale(affected)
+    # H5.4: a `failed` row (e.g. failed_policy) cannot be staled by mark_stale
+    # (SQL guard) and would keep the stage/run failed forever. Reset it with a
+    # cleared input hash so the fresh attempt is evaluated from scratch.
+    failed_rows = [row_id for row_id in affected if _stage_row_is_failed(repos, row_id)]
+    for row_id in failed_rows:
+        repos.pipeline.set_stage_run(row_id, status="pending", clear_input_hash=True)
+    staled = [row_id for row_id in affected if row_id not in set(failed_rows)]
+    if staled:
+        repos.pipeline.mark_stale(staled)
 
     if reopen_from is not None:
         repos.pipeline.set_run_status(run_id, RunStatus.RUNNING.value)
@@ -2112,6 +3079,11 @@ def shot_regenerate(
         f"({len(affected)} stage run(s) staled)"
     )
     console.print("run `studio worker --until-idle` to regenerate")
+
+
+def _stage_row_is_failed(repos: Any, stage_run_id: str) -> bool:
+    row = repos.pipeline.get_stage_run(stage_run_id)
+    return row is not None and row.status == "failed"
 
 
 def _cas(config: AppConfig, db: Database, clock: SystemClock) -> Any:
@@ -2196,6 +3168,139 @@ code {{ background: #0b1220; padding: 0.1rem 0.3rem; border-radius: 4px; }}
 """
 
 
+def _render_animatic(  # type: ignore[no-untyped-def]
+    db, repos, cas, outdir: Path, run_id: str, config, clock, ids
+) -> str:
+    """§G5: <video> per deliverable, a shot table and the frozen G2 panel.
+
+    Every string is HTML-escaped and narration text carries dir="auto".
+    """
+    from studio.pipeline.panel import gate_panel
+
+    rows = [
+        row
+        for row in repos.pipeline.list_stage_runs(run_id, stage="s9_animatic")
+        if row.status == "succeeded" and row.output_json
+    ]
+    if not rows:
+        return '<p class="muted">no animatic yet: run S9 (studio worker --until-idle)</p>'
+    engine = Engine(
+        db=db, repos=repos, dag=_dag_for_run(repos, run_id), clock=clock,
+        config=config, ids=ids, llm_subset_only=False,
+    )
+    ctx = engine.context_for(run_id)
+    gate = repos.gates.latest(run_id, "s9_animatic")
+    panel_html = ""
+    if gate is not None:
+        try:
+            panel = gate_panel(ctx, gate.id)
+        except StudioError:
+            panel = None
+        if panel is not None:
+            panel_html = (
+                '<h2>gate panel</h2><table><tr><th>verdict</th><td dir="auto">'
+                f"{_escape(str(panel['verdict']))}</td></tr>"
+                "<tr><th>spent (USD)</th><td>"
+                f"{musd_to_usd(int(panel['spend']['total_musd'])):.4f}</td></tr>"
+                f"<tr><th>clip projection</th><td dir=\"auto\">"
+                f"{_escape(json.dumps(panel['clip_projection'], ensure_ascii=False))}</td></tr>"
+                "</table>"
+            )
+    parts: list[str] = [panel_html]
+    for row in rows:
+        output = json.loads(row.output_json or "{}")
+        sha = str(output.get("animatic_sha256") or "")
+        if not sha:
+            continue
+        source = cas.resolve(sha)
+        target = outdir / f"animatic-{sha[:12]}.mp4"
+        if not target.exists():
+            shutil.copy2(source, target)
+        frames = output.get("frames")
+        shots = output.get("shots") or []
+        parts.append(
+            f"<h2>deliverable <code>{_escape(str(output.get('deliverable_id')))}</code>"
+            f" · {frames} frames · canvas {output.get('canvas')}</h2>"
+            f'<video controls preload="metadata" width="360" '
+            f'src="{_escape(target.name)}"></video>'
+            '<table id="shots"><tr><th>#</th><th>shot</th><th>start</th>'
+            "<th>frames</th><th>narration</th></tr>"
+        )
+        for shot in shots:
+            narration = " ".join(
+                str(line.get("text") or line.get("line_id") or "")
+                for line in shot.get("narration") or []
+            )
+            parts.append(
+                f'<tr data-start="{_escape(str(shot.get("start_ms")))}">'
+                f'<td>{_escape(str(shot.get("index")))}</td>'
+                f'<td><code>{_escape(str(shot.get("shot_id")))}</code></td>'
+                f'<td>{_escape(str(shot.get("start_ms")))} ms</td>'
+                f'<td>{_escape(str(shot.get("end_frame", 0)))}</td>'
+                f'<td dir="auto">{_escape(narration)}</td></tr>'
+            )
+        parts.append("</table>")
+    parts.append(
+        "<script>"
+        "document.querySelectorAll('video').forEach(function(v){"
+        "v.addEventListener('timeupdate',function(){"
+        "var t=v.currentTime*1000;var rows=document.querySelectorAll('#shots tr[data-start]');"
+        "rows.forEach(function(r){r.classList.toggle('current',"
+        "parseFloat(r.dataset.start)<=t && t<parseFloat(r.dataset.start)+4000);});"
+        "});});"
+        "</script>"
+    )
+    return "\n".join(parts)
+
+def _render_render_preview(  # type: ignore[no-untyped-def]
+    repos, cas, outdir: Path, run_id: str
+) -> str:
+    """§J: <video> per deliverable plus the measured S12 QC table."""
+    rows = [
+        row
+        for row in repos.pipeline.list_stage_runs(run_id, stage="s12_render_qc")
+        if row.status == "succeeded" and row.output_json
+    ]
+    if not rows:
+        return '<p class="muted">no render QC yet: run S12 (studio worker --until-idle)</p>'
+    parts: list[str] = []
+    for row in rows:
+        output = json.loads(row.output_json or "{}")
+        link = _copy_for_preview(outdir, cas, output.get("render_sha256"))
+        qc_link = _copy_for_preview(outdir, cas, output.get("qc_report_sha256"))
+        preset = output.get("preset") or {}
+        parts.append(
+            f"<h2>deliverable <code>{_escape(str(output.get('deliverable_id')))}</code>"
+            f" · {output.get('frames')} frames · {output.get('fps')} fps · "
+            f"{_escape(str(preset.get('width')))}x{_escape(str(preset.get('height')))}"
+            " · QC <strong style=\"color:"
+            f"{_QC_STYLE.get(str(output.get('qc_status')), '#333')}\">"
+            f"{_escape(str(output.get('qc_status')))}</strong></h2>"
+        )
+        if link:
+            parts.append(
+                '<video controls preload="metadata" width="360" '
+                f'src="{_escape(link)}"></video>'
+            )
+        parts.append(
+            "<table><tr><th>check</th><th>status</th></tr>"
+            + "".join(
+                f"<tr><td>{_escape(str(check.get('name')))}</td><td style=\"color:"
+                f"{_QC_STYLE.get(str(check.get('status')), '#333')}\">"
+                f"{_escape(str(check.get('status')))}</td></tr>"
+                for check in output.get("checks") or []
+                if isinstance(check, dict)
+            )
+            + "</table>"
+        )
+        if qc_link:
+            parts.append(
+                f'<p class="muted">QC report: <a href="{_escape(qc_link)}">'
+                f"{_escape(str(output.get('qc_report_sha256'))[:16])}</a></p>"
+            )
+    return "\n".join(parts)
+
+
 @media_app.command("preview")
 def media_preview(
     run_id: str = typer.Argument(..., help="Run id."),
@@ -2206,8 +3311,11 @@ def media_preview(
     """Write data/previews/<run_id>/<stage>.html (stdlib-only static page)."""
     stages = [stage.strip().lower()] if stage else ["sheets", "keyframes", "clips"]
     for item in stages:
-        if item not in ("sheets", "keyframes", "clips"):
-            _fail(f"--stage must be sheets|keyframes|clips, got {item!r}")
+        if item not in ("sheets", "keyframes", "clips", "animatic", "render"):
+            _fail(
+                "--stage must be sheets|keyframes|clips|animatic|render, "
+                f"got {item!r}"
+            )
 
     config, db, clock, _ids, repos = _connect()
     migrate(db)
@@ -2244,6 +3352,10 @@ def media_preview(
             )
         elif item == "keyframes":
             body_parts.append(_render_attempts(db, cas, outdir, shots, tracks, "keyframe"))
+        elif item == "animatic":
+            body_parts.append(_render_animatic(db, repos, cas, outdir, run_id, config, clock, _ids))
+        elif item == "render":
+            body_parts.append(_render_render_preview(repos, cas, outdir, run_id))
         else:
             body_parts.append(_render_attempts(db, cas, outdir, shots, tracks, "clip"))
         target = outdir / f"{item}.html"
@@ -3208,6 +4320,57 @@ def _write_smoke_artifacts(
         f"ledger vs expected: actual ${musd_to_usd(total_actual):.4f} "
         f"vs worst case ${musd_to_usd(worst_case_musd):.4f}"
     )
+
+
+# ==================================================================
+# encode
+# ==================================================================
+
+
+@encode_app.command("probe")
+def encode_probe(
+    use_cache: bool = typer.Option(True, "--cache/--no-cache", help="Reuse the probe cache."),
+) -> None:
+    """Probe NVENC with a real encode and print the resolved encoder.
+
+    Presence in `ffmpeg -encoders` is never trusted: the probe encodes 24 frames
+    at every export preset geometry. `encode.encoder: nvenc` fails closed,
+    `auto` falls back to x264 and records the scrubbed reason.
+    """
+    from studio.video.encoders import SubprocessProbeRunner, driver_string, resolve_encoder
+    from studio.video.ffmpeg import ffmpeg_version
+
+    config, *_ = _connect()
+    geometries = sorted({(p.width, p.height) for p in config.presets.channels.values()})
+    cache_file = config.settings.encode.probe.cache_file
+    cache_path = Path(cache_file) if Path(cache_file).is_absolute() else _home() / cache_file
+    version = ".".join(str(part) for part in _run_async(ffmpeg_version()))
+    try:
+        resolution = _run_async(
+            resolve_encoder(
+                config.settings,
+                SubprocessProbeRunner(),
+                geometries=geometries,
+                cache_path=cache_path if use_cache else None,
+                ffmpeg_version=version,
+                driver=driver_string(),
+            )
+        )
+    except StudioError as exc:
+        _fail(str(exc))
+    console.print(f"encoder: [bold]{resolution.profile.name}[/bold]")
+    console.print(f"reason:  {resolution.reason}")
+    if resolution.fallback_reason:
+        console.print(f"fallback: {resolution.fallback_reason}")
+    console.print(f"profile_hash: {resolution.profile.profile_hash}")
+    console.print(f"args: {' '.join(resolution.profile.args)}")
+    console.print(
+        f"cache: {'hit' if resolution.cache_hit else 'miss'} at {cache_path}"
+        if use_cache
+        else "cache: disabled"
+    )
+    console.print(f"geometries: {', '.join(f'{w}x{h}' for w, h in geometries)}")
+
 
 def main() -> None:  # pragma: no cover
     app()

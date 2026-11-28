@@ -8,6 +8,7 @@ the audio stages and, after them, the media stages (s4p → s5a → ... → s10)
 from __future__ import annotations
 
 from studio.domain.enums import GateKind, Scope
+from studio.export.stage import ExportHandler
 from studio.media.stages import (
     CharacterSheetHandler,
     ClipGenHandler,
@@ -23,9 +24,15 @@ from studio.pipeline.stages_audio import (
     TtsLineHandler,
     TtsPreflightHandler,
 )
+from studio.pipeline.stages_bible import BibleProposalHandler
+from studio.pipeline.stages_render import (
+    AnimaticHandler,
+    AssembleHandler,
+    RenderQcHandler,
+)
 from studio.pipeline.stages_text import text_specs
 
-__all__ = ["audio_specs", "media_specs", "production_specs"]
+__all__ = ["audio_specs", "bible_proposal_specs", "media_specs", "production_specs"]
 
 
 def audio_specs() -> list[StageSpec]:
@@ -75,7 +82,12 @@ def audio_specs() -> list[StageSpec]:
 
 
 def media_specs(*, after: tuple[str, ...] = ("s7b_audio_mix",)) -> list[StageSpec]:
-    """S8a (G0) → S8 (G2) → S10p → S10, appended after the audio chain."""
+    """S8a (G0) → S8 → S9 (G2) → S10p → S10 → S11 → S12 (G3) → S13.
+
+    Phase 5 moved G2 from S8 to S9: the human reviews the *animatic* (real
+    stills at real timing over the real master), and rejecting there re-runs
+    only the named shots' keyframes (``gate_reject_stage``).
+    """
     return [
         StageSpec(
             name="s8a_character_sheets",
@@ -90,13 +102,22 @@ def media_specs(*, after: tuple[str, ...] = ("s7b_audio_mix",)) -> list[StageSpe
             scope=Scope.SHOT,
             depends_on=("s8a_character_sheets",),
             handler=KeyframeHandler(),
-            gate_after=GateKind.G2_KEYFRAMES,
+            gate_after=None,
             spends_money=True,
+        ),
+        StageSpec(
+            name="s9_animatic",
+            scope=Scope.DELIVERABLE,
+            depends_on=("s8_keyframes", "s7b_audio_mix"),
+            handler=AnimaticHandler(),
+            gate_after=GateKind.G2_KEYFRAMES,
+            spends_money=False,
+            gate_reject_stage="s8_keyframes",
         ),
         StageSpec(
             name="s10p_clip_preflight",
             scope=Scope.EPISODE,
-            depends_on=("s8_keyframes",),
+            depends_on=("s9_animatic",),
             handler=ClipPreflightHandler(),
             gate_after=None,
             spends_money=False,
@@ -108,6 +129,36 @@ def media_specs(*, after: tuple[str, ...] = ("s7b_audio_mix",)) -> list[StageSpe
             handler=ClipGenHandler(),
             gate_after=None,
             spends_money=True,
+        ),
+        StageSpec(
+            name="s11_assemble",
+            scope=Scope.DELIVERABLE,
+            depends_on=("s10_clips", "s7b_audio_mix"),
+            handler=AssembleHandler(),
+            gate_after=None,
+            spends_money=False,
+        ),
+        # Gate G3 lives on the render, never on text: rejecting it re-runs the
+        # free assembly (a new render sha) rather than any paid stage.
+        StageSpec(
+            name="s12_render_qc",
+            scope=Scope.DELIVERABLE,
+            depends_on=("s11_assemble",),
+            handler=RenderQcHandler(),
+            gate_after=GateKind.G3_FINAL_CUT,
+            gate_reject_stage="s11_assemble",
+            spends_money=False,
+        ),
+        # S13 exports the approved render. Free, no LLM, no network — but the
+        # barrier demands G1, G0, G2 and G3 (on S12) before it may write a file.
+        StageSpec(
+            name="s13_export",
+            scope=Scope.DELIVERABLE,
+            depends_on=("s12_render_qc",),
+            handler=ExportHandler(),
+            gate_after=None,
+            spends_money=False,
+            requires_cleared_gates=True,
         ),
     ]
 
@@ -126,11 +177,38 @@ def preflight_specs(*, after: tuple[str, ...] = ("metadata_safety",)) -> list[St
     ]
 
 
+def bible_proposal_specs(*, after: tuple[str, ...] = ("shot_plan",)) -> list[StageSpec]:
+    """S14 — bible proposals, episode scope, paid (§L).
+
+    Deliberately after S3 only: it reads the episode's scenes and the current
+    bible, and its single gated ancestor is `shot_plan` (G1). That keeps
+    T-GATE-02 true (no paid stage has a G3 ancestor) while still refusing to
+    spend before the script gate is approved.
+    """
+    return [
+        StageSpec(
+            name="s14_bible_proposals",
+            scope=Scope.EPISODE,
+            depends_on=after,
+            handler=BibleProposalHandler(),
+            gate_after=None,
+            spends_money=True,
+        )
+    ]
+
+
 def production_specs() -> list[StageSpec]:
     """Full production DAG.
 
-    Appended after the terminal text stage(s), even though the
-    metadata_safety G3 round currently sits there (§M / R4):
-    s4p → s5a → s5 → s6 → s7 → s7b → s8a(G0) → s8(G2) → s10p → s10.
+    Text (S1 → S2 → S3/G1 → S4) then the media/audio chain, S13, and S14 as a
+    side branch off S3:
+    s4p → s5a → s5 → s6 → s7 → s7b → s8a(G0) → s8 → s9(G2) → s10p → s10 →
+    s11 → s12(G3) → s13, plus s14 after s3.
     """
-    return [*text_specs(), *preflight_specs(), *audio_specs(), *media_specs()]
+    return [
+        *text_specs(),
+        *bible_proposal_specs(),
+        *preflight_specs(),
+        *audio_specs(),
+        *media_specs(),
+    ]

@@ -26,7 +26,7 @@ from studio.core.ids import Ids, UlidIds
 from studio.db.connection import Database
 from studio.db.repos import StudioRepos
 from studio.db.repos.pipeline import subject_from_stage_run
-from studio.domain.enums import RunStatus
+from studio.domain.enums import GateKind, RunStatus
 from studio.domain.errors import (
     BudgetExceeded,
     ProviderQuotaExceeded,
@@ -99,6 +99,13 @@ class Engine:
                 max_polls=1000,
             )
         return self._gateway
+
+    def context_for(self, run_id: str) -> RunContext:
+        """Public read-only context (gate panel, previews, doctor-style reports)."""
+        run = self.repos.pipeline.get_run(run_id)
+        if run is None:
+            raise StudioError(f"unknown run: {run_id}")
+        return self._context(run, None)
 
     def _context(self, run: PipelineRunRow, stage_run_id: str | None) -> RunContext:
         from studio.pipeline.context import RunContext
@@ -202,7 +209,13 @@ class Engine:
             )
         for row in self.repos.pipeline.list_stage_runs(run_id):
             if row.status == "failed":
-                self.repos.pipeline.set_stage_run(row.id, status="pending")
+                # H5.4: a failed row keeps the input_hash it failed against. If
+                # the operator edited the prompt in between, `_execute_stage_job`
+                # would see a mismatch, re-pend the row and loop forever. Clear
+                # it so the next job evaluates the new attempt from scratch.
+                self.repos.pipeline.set_stage_run(
+                    row.id, status="pending", clear_input_hash=True
+                )
         self.repos.pipeline.set_run_status(run_id, RunStatus.RUNNING.value)
         if run.episode_id:
             self.repos.content.set_episode_status(run.episode_id, RunStatus.RUNNING.value)
@@ -353,6 +366,7 @@ class Engine:
         allow = list(self.config.settings.gates.allow_auto_approve_in)
         run = self.repos.pipeline.get_run(run_id)
         assert run is not None
+        presented = self._presented_panel(run_id, spec, gate_kind)
         try:
             _gate, auto_approved = self.gates.create_gate_round(
                 run_id=run_id,
@@ -362,6 +376,7 @@ class Engine:
                 profile=run.profile,
                 auto_approve=bool(run.auto_approve),
                 allow_auto_approve_in=allow,
+                presented=presented,
             )
         except StudioError:
             logger.exception("gate creation failed for %s/%s", run_id, spec.name)
@@ -371,6 +386,35 @@ class Engine:
             return False
         self.repos.pipeline.set_run_status(run_id, RunStatus.AWAITING_APPROVAL.value)
         return True
+
+    def _presented_panel(
+        self, run_id: str, spec: StageSpec, gate_kind: GateKind
+    ) -> dict[str, object] | None:
+        """Freeze the mutable review panel onto the gate row (§G4).
+
+        Mutable numbers (spend, caps, drift) must never reach the stage output
+        or the snapshot hash, so they are captured here, once, for audit.
+        Presentation must never block a gate: any failure yields no panel.
+        """
+        if gate_kind not in (GateKind.G2_KEYFRAMES, GateKind.G3_FINAL_CUT):
+            return None
+        from studio.pipeline.panel import panel_for_new_gate
+
+        try:
+            ctx = self.context_for(run_id)
+            round_no = self.repos.gates.count_rounds(run_id, spec.name) + 1
+            return dict(
+                panel_for_new_gate(
+                    ctx,
+                    run_id=run_id,
+                    gate=gate_kind.value,
+                    stage=spec.name,
+                    round_no=round_no,
+                )
+            )
+        except Exception:  # the panel is advisory; never fail the gate for it
+            logger.exception("gate panel failed for %s/%s", run_id, spec.name)
+            return None
 
     @staticmethod
     def _gate_snapshot_hash(rows: list[StageRunRow]) -> str:
@@ -457,10 +501,31 @@ class Engine:
         subject = subject_from_stage_run(row)
         ctx = self._context(run, stage_run_id)
 
-        # ---- H0: paid-stage gate barrier --------------------------------
+        # ---- H0 / H5.7: stage barrier -------------------------------------
         # This runs BEFORE input_hash/run: a speculative job claimed while a
         # gate is pending must never reach a handler that can spend money.
+        # Phase 5: free stages may opt in (`requires_cleared_gates`) and a
+        # closed episode blocks every paid stage regardless of gates.
+        needs_gate_proof = spec.spends_money or spec.requires_cleared_gates
         if spec.spends_money:
+            from studio.pipeline.barrier import episode_closed_problem
+
+            closed = episode_closed_problem(self.repos, run)
+            if closed is not None:
+                self.repos.jobs.complete(job.id)
+                self.repos.audit.append(
+                    actor="system",
+                    entity=f"stage_run:{stage_run_id}",
+                    event="episode_closed",
+                    payload={
+                        "run_id": run.id,
+                        "stage": spec.name,
+                        "subject": subject.id,
+                        "reason": closed,
+                    },
+                )
+                return
+        if needs_gate_proof:
             from studio.pipeline.barrier import ancestor_gate_problems
 
             ctx.gate_cleared = False
@@ -472,7 +537,11 @@ class Engine:
                 self.repos.audit.append(
                     actor="system",
                     entity=f"stage_run:{stage_run_id}",
-                    event="paid_stage_deferred",
+                    event=(
+                        "paid_stage_deferred"
+                        if spec.spends_money
+                        else "free_stage_deferred"
+                    ),
                     payload={
                         "run_id": run.id,
                         "stage": spec.name,
@@ -507,7 +576,9 @@ class Engine:
             current_hash = None
             logger.warning("input_hash() failed for %s; proceeding", stage_run_id)
         if row.input_hash and current_hash and current_hash != row.input_hash:
-            self.repos.pipeline.set_stage_run(stage_run_id, status="pending")
+            self.repos.pipeline.set_stage_run(
+                stage_run_id, status="pending", clear_input_hash=True
+            )
             self.repos.jobs.complete(job.id)
             self.repos.jobs.enqueue(
                 kind="advance_run",

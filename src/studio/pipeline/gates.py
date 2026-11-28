@@ -9,8 +9,10 @@ gates.allow_auto_approve_in AND the run was created with auto_approve=True;
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
+from studio.core.canonical import canonical_json
 from studio.core.clock import Clock
 from studio.core.ids import Ids, UlidIds
 from studio.db.connection import Database
@@ -20,10 +22,12 @@ from studio.domain.enums import GateKind, Profile, RunStatus, Scope
 from studio.domain.errors import GatePolicyError
 from studio.domain.models import GateRow
 from studio.domain.refs import SubjectRef, subjects_related
+from studio.pipeline.checklist import normalize_checklist
 from studio.pipeline.dag import Dag
 from studio.pipeline.subjects import shot_subject
 
 _SHEETS_STAGE = "s8a_character_sheets"
+_RENDER_QC_STAGE = "s12_render_qc"
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,7 @@ class GateService:
         profile: str,
         auto_approve: bool,
         allow_auto_approve_in: list[Profile],
+        presented: dict[str, object] | None = None,
     ) -> tuple[GateRow, bool]:
         """Returns (gate, auto_approved). Raises GatePolicyError on policy violations."""
         if auto_approve:
@@ -82,10 +87,21 @@ class GateService:
             subject_id=subject_id,
             round=round_no,
             snapshot_hash=snapshot_hash,
+            presented_json=(canonical_json(presented).decode() if presented is not None else None),
         )
         if auto_approve:
+            # Phase 5 §J: a machine-filled G3 checklist is recorded as such;
+            # S13's final blockers later refuse auto-made attestations.
+            auto_checklist = (
+                canonical_json(normalize_checklist(None, profile=profile, auto=True)).decode()
+                if gate is GateKind.G3_FINAL_CUT
+                else None
+            )
             decided = self.repos.gates.decide(
-                created.id, status="auto_approved", note="auto-approved (profile policy)"
+                created.id,
+                status="auto_approved",
+                note="auto-approved (profile policy)",
+                checklist_json=auto_checklist,
             )
             assert decided is not None
             self.repos.audit.append(
@@ -112,9 +128,27 @@ class GateService:
 
     # ---- decisions -----------------------------------------------------------
 
-    def approve(self, gate_id: str, note: str | None = None) -> GateRow:
+    def approve(
+        self,
+        gate_id: str,
+        note: str | None = None,
+        checklist: dict[str, object] | None = None,
+    ) -> GateRow:
         gate = self._pending_gate(gate_id)
-        decided = self.repos.gates.decide(gate.id, status="approved", note=note)
+        checklist_json: str | None = None
+        if gate.gate == GateKind.G3_FINAL_CUT.value:
+            run = self.repos.pipeline.get_run(gate.run_id)
+            profile = run.profile if run is not None else Profile.FINAL.value
+            checklist_json = canonical_json(
+                normalize_checklist(checklist, profile=profile, auto=False)
+            ).decode()
+        elif checklist:
+            raise GatePolicyError(
+                f"gate {gate_id} ({gate.gate}) does not take an approval checklist"
+            )
+        decided = self.repos.gates.decide(
+            gate.id, status="approved", note=note, checklist_json=checklist_json
+        )
         assert decided is not None
         self.repos.audit.append(
             actor="operator",
@@ -126,6 +160,11 @@ class GateService:
                 "gate": gate.gate,
                 "round": gate.round,
                 "note": note,
+                "checklist": (
+                    normalize_checklist(json.loads(checklist_json), profile="draft")
+                    if checklist_json
+                    else None
+                ),
             },
         )
         self._after_gate_approved(decided)
@@ -138,15 +177,37 @@ class GateService:
         gate_id: str,
         note: str | None,
         rejections: list[ShotRejection],
+        *,
+        deliverable_id: str | None = None,
     ) -> GateRow:
-        if not rejections:
+        """Reject a gate.
+
+        Shot rejections re-run the paid stage for exactly those shots (G2).
+        A ``deliverable_id`` rejects a *render* (G3): the assembly and QC rerun
+        for that deliverable only, which is free and produces a new render sha.
+        """
+        if not rejections and deliverable_id is None:
             raise GatePolicyError("request_changes requires at least one rejected item")
         gate = self._pending_gate(gate_id)
         if gate.stage == _SHEETS_STAGE:
             return self._request_changes_sheets(gate, note, rejections)
         affected: list[str] = []
-        downstream = sorted(self.dag.downstream(gate.stage))
-        stages_to_stale = {gate.stage, *downstream}
+        # Phase 5 (§E2): a G2 rejection re-runs the *keyframe* stage, not the
+        # animatic: only the named shots are re-paid, and the rebuilt animatic
+        # creates the next G2 round.
+        spec = self.dag.spec(gate.stage)
+        reject_stage = spec.gate_reject_stage or gate.stage
+        downstream = sorted(self.dag.downstream(reject_stage))
+        stages_to_stale = {reject_stage, *downstream}
+        if deliverable_id is not None:
+            anchor = SubjectRef(scope=Scope.DELIVERABLE, id=deliverable_id)
+            for row in self.repos.pipeline.list_stage_runs(gate.run_id):
+                if row.stage not in stages_to_stale:
+                    continue
+                if row.status not in ("succeeded", "pending", "running", "stale"):
+                    continue
+                if subjects_related(anchor, subject_from_stage_run(row)):
+                    affected.append(row.id)
         for rejection in rejections:
             shot = self.repos.content.get_shot(rejection.shot_id)
             if shot is None:
@@ -188,6 +249,7 @@ class GateService:
                 "gate": gate.gate,
                 "round": gate.round,
                 "note": note,
+                "deliverable_id": deliverable_id,
                 "rejections": [
                     {"shot_id": r.shot_id, "edited_prompt": r.edited_prompt} for r in rejections
                 ],

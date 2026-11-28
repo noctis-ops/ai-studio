@@ -38,6 +38,10 @@ class EpisodeRow(_Row):
     languages_json: str
     aspects_json: str
     created_at: str
+    # Phase 5 (migration 007): adaptation provenance + publish marker.
+    source_ref: str | None = None
+    source_license: str | None = None
+    published_at: str | None = None
 
 
 class TrackRow(_Row):
@@ -55,6 +59,9 @@ class DeliverableRow(_Row):
     created_at: str
     metadata_json: str | None = None
     safety_status: str = "pending"
+    # Phase 5: set by `studio publish mark`.
+    published_at: str | None = None
+    published_url: str | None = None
 
 
 class ShotRow(_Row):
@@ -114,6 +121,28 @@ class NarrationLineRow(_Row):
         return self.text_final if self.text_final is not None else self.text
 
 
+class ExportRow(_Row):
+    id: str
+    deliverable_id: str
+    render_asset_id: str
+    dir_path: str
+    profile: str
+    status: str
+    created_at: str
+
+
+class BibleProposalRow(_Row):
+    id: str
+    episode_id: str
+    series_id: str
+    base_bible_version: int
+    status: str
+    proposal_json: str
+    created_at: str
+    provider_call_id: str | None = None
+    decided_at: str | None = None
+
+
 class AssetRow(_Row):
     sha256: str
     rel_path: str
@@ -127,6 +156,8 @@ class AssetRow(_Row):
     created_at: str
     purged_at: str | None
     purge_after: str | None = None
+    # Phase 5 (§M): why a purge removed it (`s15_purge:<class>: episode <id>`).
+    purge_reason: str | None = None
 
 
 class SceneRow(_Row):
@@ -344,6 +375,9 @@ class GateRow(_Row):
     note: str | None
     created_at: str
     decided_at: str | None
+    # Phase 5 (migration 007): G3 checklist + frozen presented panel.
+    checklist_json: str | None = None
+    presented_json: str | None = None
 
 
 class AuditEventRow(_Row):

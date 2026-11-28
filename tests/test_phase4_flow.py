@@ -195,7 +195,7 @@ async def test_pre_01_preflight_lists_every_problem_at_once(tmp_path, monkeypatc
     approve_parked(env, "G1_SCRIPT", note="script approved")
     await drain(env)
     add_music_and_scene(env)
-    approve_parked(env, "G3_FINAL_CUT", note="metadata approved")
+    approve_parked(env, "G1_SCRIPT", note="metadata approved")
     await drain(env)  # s4p runs and fails
     rows = stage_rows(env, "s4p_media_preflight")
     assert len(rows) == 1 and rows[0]["status"] == "failed"
@@ -242,16 +242,18 @@ async def test_pre_01_over_budget_halts_before_any_spend(tmp_path, monkeypatch):
     env.repos.budgets.reset_kill_switch("episode", episode_id, new_cap_musd=1)
 
     add_music_and_scene(env)
-    approve_parked(env, "G3_FINAL_CUT", note="metadata approved")
+    approve_parked(env, "G1_SCRIPT", note="metadata approved")
     await drain(env)  # s4p runs; the affordability guard halts the run
 
     run = env.repos.pipeline.get_run(env.run_row.id)
     assert run is not None and run.status == "halted_budget"
     halted = audits(env, "budget_halted")
     assert halted, "expected a budget_halted audit"
-    assert any(
-        "expected media spend" in str(audit.get("error", "")) for audit in halted
-    ), halted
+    # Phase 5: a paid stage now sits in the *text* lane (S14 bible proposals),
+    # so with a 1-micro-USD cap the reservation guard halts there first instead
+    # of at s4p. The property under test is unchanged: the run halts before a
+    # single paid call, and the audit names the cap that refused the reserve.
+    assert any("cap 1 micro-USD" in str(audit.get("error", "")) for audit in halted), halted
     # no paid call was made, no media stage was created
     assert _paid_media_calls(env) == []
     assert stage_rows(env, "s8a_character_sheets") == []
@@ -312,7 +314,7 @@ async def test_clp_02_changing_video_model_stales_s6(tmp_path, monkeypatch):
     approve_parked(env, "G1_SCRIPT", note="script approved")
     await drain(env)  # parked at G3; S6 has not run yet
     add_music_and_scene(env)
-    approve_parked(env, "G3_FINAL_CUT", note="metadata approved")
+    approve_parked(env, "G1_SCRIPT", note="metadata approved")
     await drain(env)  # S6 succeeded by now (run parked at G0)
     s6_row = [row for row in stage_rows(env, "s6_timing") if row["status"] == "succeeded"][-1]
     stored_hash = s6_row["input_hash"]
@@ -484,11 +486,11 @@ async def test_eng_15_no_paid_call_before_ancestor_gates(tmp_path, monkeypatch):
 
     approve_parked(env, "G1_SCRIPT", note="script approved")
     await drain(env)
-    assert pending_gates(env, "G3_FINAL_CUT")
+    assert pending_gates(env, "G1_SCRIPT")
     assert _paid_media_calls(env) == [], "no media spend before the G3 round"
 
     add_music_and_scene(env)
-    approve_parked(env, "G3_FINAL_CUT", note="metadata approved")
+    approve_parked(env, "G1_SCRIPT", note="metadata approved")
     await drain(env)
     assert pending_gates(env, "G0_CHARACTERS")
     assert len(provider_calls(env, capability="tts")) == line_count
@@ -508,9 +510,15 @@ async def test_eng_15_no_paid_call_before_ancestor_gates(tmp_path, monkeypatch):
     approve_parked(env, "G2_KEYFRAMES", note="keyframes approved")
     await drain(env)
     assert provider_calls(env, capability="image_to_video") != []
+    # Phase 5: the chain ends at S12 and parks at G3 (the final cut).
+    assert pending_gates(env, "G3_FINAL_CUT")
+    video_calls_before_g3 = len(provider_calls(env, capability="image_to_video"))
+    approve_parked(env, "G3_FINAL_CUT", note="final cut approved")
+    await drain(env)
     run = env.repos.pipeline.get_run(env.run_row.id)
     assert run is not None and run.status == "completed"
     assert len(provider_calls(env, capability="image_to_video")) == 3
+    assert video_calls_before_g3 == 3, "render/render QC are free"
 
 
 # ==================================================================
