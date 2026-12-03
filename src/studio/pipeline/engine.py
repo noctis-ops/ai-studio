@@ -28,7 +28,9 @@ from studio.db.repos import StudioRepos
 from studio.db.repos.pipeline import subject_from_stage_run
 from studio.domain.enums import GateKind, RunStatus
 from studio.domain.errors import (
+    AssetPurged,
     BudgetExceeded,
+    EpisodeClosed,
     ProviderQuotaExceeded,
     StudioError,
     TransientProviderError,
@@ -207,6 +209,12 @@ class Engine:
             raise StudioError(
                 f"run {run_id} is {run.status}; only halted_budget or failed runs can resume"
             )
+        if run.episode_id:
+            ep = self.repos.content.get_episode(run.episode_id)
+            if ep is not None and ep.status in ("published", "archived"):
+                raise EpisodeClosed(
+                    f"episode {ep.id} is {ep.status}; resume is refused"
+                )
         for row in self.repos.pipeline.list_stage_runs(run_id):
             if row.status == "failed":
                 # H5.4: a failed row keeps the input_hash it failed against. If
@@ -703,9 +711,26 @@ class Engine:
         if run.episode_id:
             self.repos.content.set_episode_status(run.episode_id, RunStatus.FAILED.value)
         self.repos.jobs.mark_failed(job.id)
+        payload: dict[str, Any] = {
+            "stage_run_id": row.id,
+            "run_id": run.id,
+            "error": str(exc)[:500],
+        }
+        if isinstance(exc, AssetPurged):
+            payload.update(
+                {
+                    "error_type": "AssetPurged",
+                    "sha": exc.sha,
+                    "kind": exc.kind,
+                    "stage": exc.stage or row.stage,
+                    "subject": exc.subject or row.subject_id,
+                    "cache_key": exc.cache_key,
+                    "estimated_repay_musd": exc.estimated_repay_musd,
+                }
+            )
         self.repos.audit.append(
             actor="engine",
             entity=f"stage_run:{row.id}",
             event="stage_run_failed",
-            payload={"stage_run_id": row.id, "run_id": run.id, "error": str(exc)[:500]},
+            payload=payload,
         )

@@ -85,6 +85,7 @@ def _shot_rows(env) -> list:
 async def test_p4f_01_policy_blocked_recovery_reaches_g2_without_repaying_siblings(
     tmp_path, monkeypatch
 ):
+    """T-P4F-01: policy-blocked recovery reaches G2 without repaying siblings."""
     image = TrapImageProvider(
         ledger_path=tmp_path / "img_jobs.json",
         width_16x9=960,
@@ -191,6 +192,7 @@ def _count_frames(path: Path) -> int:
 @pytest.mark.ffmpeg
 @pytest.mark.asyncio
 async def test_p4f_02_clip_regeneration_keeps_s6_locked_values(tmp_path, monkeypatch):
+    """T-P4F-02: clip regeneration keeps S6 locked timing columns."""
     env = build_env(tmp_path, monkeypatch)
     await run_to_s10(env)
 
@@ -260,6 +262,7 @@ async def test_p4f_02_clip_regeneration_keeps_s6_locked_values(tmp_path, monkeyp
 
 
 def test_cfg_06_deprecated_circuit_breaker_is_ignored_with_warning(tmp_path, monkeypatch):
+    """T-CFG-06: deprecated circuit_breaker_consecutive_failures warns and is ignored."""
     import warnings
 
     from conftest import make_home
@@ -320,6 +323,7 @@ assert MockImageProvider is not None
 
 
 def test_cov_01_floor_script_fails_below_floor_and_on_stale_rules(tmp_path):
+    """T-COV-01: check_coverage_floors.py fails below floor and on stale rules."""
     import importlib.util
     import json
 

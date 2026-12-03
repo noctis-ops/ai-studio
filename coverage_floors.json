@@ -105,6 +105,50 @@
     {
       "glob": "src/studio/retention/*.py",
       "floor": 88.0
+    },
+    {
+      "glob": "src/studio/pipeline/qc_render.py",
+      "floor": 88.0
+    },
+    {
+      "glob": "src/studio/providers/factory.py",
+      "floor": 85.0
+    },
+    {
+      "glob": "src/studio/db/migrate.py",
+      "floor": 85.0
+    },
+    {
+      "glob": "src/studio/providers/openai_llm.py",
+      "floor": 85.0
+    },
+    {
+      "glob": "src/studio/services/*.py",
+      "floor": 90.0
+    },
+    {
+      "glob": "src/studio/ui/rtl.py",
+      "floor": 90.0
+    },
+    {
+      "glob": "src/studio/ui/redact.py",
+      "floor": 90.0
+    },
+    {
+      "glob": "src/studio/ui/format.py",
+      "floor": 90.0
+    },
+    {
+      "glob": "src/studio/ui/media.py",
+      "floor": 90.0
+    },
+    {
+      "glob": "src/studio/ui/theme.py",
+      "floor": 90.0
+    },
+    {
+      "glob": "src/studio/ui/pages/*.py",
+      "floor": 75.0
     }
   ]
 }

@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Coroutine
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any, NoReturn, TypeVar
 
@@ -25,7 +26,7 @@ from studio.core.ids import UlidIds
 from studio.db import build_repos, migrate
 from studio.db.connection import Database
 from studio.db.repos import StudioRepos
-from studio.domain.enums import BudgetScope, Language, Profile, RunStatus
+from studio.domain.enums import Language, Profile, RunStatus
 from studio.domain.errors import RegistryError, StudioError
 from studio.domain.money import musd_to_usd, usd_to_musd
 from studio.pipeline.dag import Dag
@@ -99,6 +100,33 @@ def _connect() -> tuple[AppConfig, Database, SystemClock, UlidIds, StudioRepos]:
     ids = UlidIds()
     repos = build_repos(db, clock, ids)
     return config, db, clock, ids, repos
+
+
+def _svc(*, migrate_db: bool = False) -> Any:
+    from studio.services import Services
+
+    svc = Services(_home())
+    if migrate_db:
+        svc.db_path.parent.mkdir(parents=True, exist_ok=True)
+        migrate(svc.write.db)
+    return svc
+
+
+def _cli_ctx(
+    *,
+    confirm_token: str | None = None,
+    typed_confirmation: str | None = None,
+) -> Any:
+    import uuid
+
+    from studio.services.dto import ActionContext
+
+    return ActionContext(
+        actor="operator",
+        idempotency_key=f"cli-{uuid.uuid4()}",
+        confirm_token=confirm_token,
+        typed_confirmation=typed_confirmation,
+    )
 
 
 T = TypeVar("T")
@@ -663,6 +691,7 @@ def doctor(
                 ".".join(str(part) for part in ff_version),
             )
         )
+        checks.append(_ffmpeg_ffprobe_version_row(ffmpeg, ffprobe))
         checks.append(
             (
                 "ffmpeg audio filters",
@@ -672,6 +701,8 @@ def doctor(
         )
     except Exception as exc:
         checks.append(("ffmpeg capability check", "FAIL", str(exc)[:200]))
+        if ffmpeg or ffprobe:
+            checks.append(_ffmpeg_ffprobe_version_row(ffmpeg, ffprobe))
 
     # Phase 4: carry the visual-filter result forward for the media rows.
     missing_filters = missing
@@ -722,10 +753,14 @@ def doctor(
             if proc.returncode == 0:
                 nvenc, detail = "PASS", "h264_nvenc encode OK"
             else:
-                detail = (
-                    proc.stderr.decode("utf-8", "replace").strip().splitlines()[-1][:160]
-                    or "encode failed"
-                )
+                from studio.video.encoders import scrub_text
+
+                lines = [
+                    ln.strip()
+                    for ln in proc.stderr.decode("utf-8", "replace").splitlines()
+                    if ln.strip()
+                ]
+                detail = (scrub_text(lines[0]) if lines else "")[:160] or "encode failed"
         except Exception as exc:  # pragma: no cover - informational only
             detail = f"probe failed: {exc}"
     checks.append(("NVENC h264 probe (informational)", nvenc, detail))
@@ -796,6 +831,45 @@ def doctor(
         raise typer.Exit(code=1)
 
 
+def _parse_ff_binary_version(binary: str | None) -> tuple[str, int | None]:
+    """Return (short_version_label, major_int_or_None) from `<bin> -version`."""
+    import re
+
+    if not binary:
+        return ("missing", None)
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [binary, "-version"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception as exc:
+        return (f"error: {exc}", None)
+    text = proc.stdout.decode("utf-8", "replace").strip()
+    if proc.returncode != 0 or not text:
+        return (f"exit {proc.returncode}", None)
+    first = text.splitlines()[0]
+    m = re.search(r"version\s+n?(\d+)\.(\d+)(?:\.(\d+))?", first)
+    if m:
+        ver = ".".join(p for p in m.groups() if p is not None)
+        return (ver, int(m.group(1)))
+    m_git = re.search(r"version\s+([^\s]+)", first)
+    label = m_git.group(1) if m_git else first[:40]
+    return (label, None)
+
+
+def _ffmpeg_ffprobe_version_row(ffmpeg: str | None, ffprobe: str | None) -> tuple[str, str, str]:
+    ff_label, ff_major = _parse_ff_binary_version(ffmpeg)
+    fp_label, fp_major = _parse_ff_binary_version(ffprobe)
+    detail = f"ffmpeg={ff_label}, ffprobe={fp_label}"
+    if not ffmpeg or not ffprobe:
+        return ("ffmpeg/ffprobe versions", "WARN", detail)
+    if ff_major is None or fp_major is None or ff_major != fp_major:
+        return ("ffmpeg/ffprobe versions", "WARN", f"{detail} (majors differ)")
+    return ("ffmpeg/ffprobe versions", "PASS", detail)
+
+
 def _phase5_doctor_rows() -> list[tuple[str, str, str]]:
     """Doctor rows added by Phase 5 (§N): export, disk, presets, retention, scratch."""
     import shutil as _shutil
@@ -845,7 +919,11 @@ def _phase5_doctor_rows() -> list[tuple[str, str, str]]:
             )
         else:
             rows.append(
-                ("presets vs channels", "PASS", f"{len(channels)} channel keys, 4 presets")
+                (
+                    "presets vs channels",
+                    "PASS",
+                    f"{len(channels)} channel keys, {len(app_config.presets.channels)} presets",
+                )
             )
     except Exception as exc:
         rows.append(("presets vs channels", "FAIL", str(exc)[:160]))
@@ -1160,17 +1238,83 @@ def worker(
     ),
 ) -> None:
     """Run the worker loop."""
+    from studio import __version__
+    from studio.core.clock import format_ts
+    from studio.core.locks import FileLock, worker_lock_paths, write_worker_info
+
     config, db, clock, ids, repos = _connect()
     migrate(db)
-    dag = Dag(_pipeline_specs(production))
-    engine = Engine(
-        db=db, repos=repos, dag=dag, clock=clock, config=config, ids=ids,
-        llm_subset_only=False,
-    )
-    instance = Worker(db, engine, repos, config, clock)
+    home = Path(config.settings.paths.home)
+    lock_path, info_path = worker_lock_paths(home)
+    lock = FileLock(lock_path)
+    if not lock.try_acquire():
+        console.print(
+            f"[red]error:[/red] worker lock is already held ({lock_path}); "
+            "another studio worker is running"
+        )
+        raise typer.Exit(code=3)
 
-    jobs = _run_async(instance.run(until_idle=until_idle, max_jobs=max_jobs))
-    console.print(f"jobs executed: {jobs}")
+    started_at = format_ts(clock.now())
+    pid = os.getpid()
+
+    def _beat() -> None:
+        write_worker_info(
+            info_path,
+            pid=pid,
+            started_at=started_at,
+            version=__version__,
+            heartbeat_at=format_ts(clock.now()),
+        )
+
+    _beat()
+    try:
+        dag = Dag(_pipeline_specs(production))
+        engine = Engine(
+            db=db, repos=repos, dag=dag, clock=clock, config=config, ids=ids,
+            llm_subset_only=False,
+        )
+        instance = Worker(db, engine, repos, config, clock, on_heartbeat=_beat)
+
+        jobs = _run_async(instance.run(until_idle=until_idle, max_jobs=max_jobs))
+        console.print(f"jobs executed: {jobs}")
+    finally:
+        with suppress(OSError):
+            if info_path.is_file():
+                info_path.unlink()
+        lock.release()
+
+
+@app.command("ui")
+def ui_cmd(
+    host: str | None = typer.Option(
+        None, "--host", help="Bind address (must be loopback unless --unauthenticated-ok-i-know)."
+    ),
+    port: int | None = typer.Option(None, "--port", help="HTTP port for Streamlit."),
+    no_worker: bool = typer.Option(
+        False, "--no-worker", help="Do not spawn a child `studio worker` process."
+    ),
+    unauthenticated_ok_i_know: bool = typer.Option(
+        False,
+        "--unauthenticated-ok-i-know",
+        help="Explicitly allow binding to a non-loopback host without authentication.",
+    ),
+) -> None:
+    """Launch the local Executive Producer Streamlit dashboard."""
+    from studio.ui.launcher import launch_ui
+
+    home = _home()
+    try:
+        rc = launch_ui(
+            home=home,
+            host=host,
+            port=port,
+            no_worker=no_worker,
+            unauthenticated_ok_i_know=unauthenticated_ok_i_know,
+        )
+    except (RuntimeError, ValueError, StudioError) as exc:
+        _fail(str(exc))
+    if rc != 0:
+        raise typer.Exit(code=rc)
 
 
 @app.command()
@@ -1179,9 +1323,60 @@ def resume(
     production: bool = typer.Option(
         False, "--production", help="Resume a production-DAG run."
     ),
+    allow_repay_purged: bool = typer.Option(
+        False,
+        "--allow-repay-purged",
+        help="Authorize a one-shot repay for a purged-asset failure on --stage.",
+    ),
+    stage: str | None = typer.Option(
+        None, "--stage", help="Stage name for --allow-repay-purged."
+    ),
+    subject: str | None = typer.Option(
+        None, "--subject", help="Optional subject id for --allow-repay-purged."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", help="Confirm repay authorization and resume."
+    ),
 ) -> None:
     """Resume a halted_budget or failed run."""
     config, db, clock, ids, repos = _connect()
+    migrate(db)
+    if allow_repay_purged:
+        from studio.services.retention import authorize_repay, repay_preview
+
+        if not stage:
+            _fail("--allow-repay-purged requires --stage")
+        try:
+            preview = repay_preview(
+                db, settings=config.settings, run_id=run_id, stage=stage, subject=subject
+            )
+        except StudioError as exc:
+            _fail(str(exc))
+        console.print(
+            f"repay preview: stage={preview.details.get('stage')} "
+            f"subject={preview.details.get('subject')} "
+            f"sha={preview.details.get('sha')} "
+            f"estimated cost=${preview.estimate_musd / 1_000_000:.4f}"
+        )
+        if not yes:
+            console.print(
+                "dry run: authorization not written — re-run with --yes to authorize and resume"
+            )
+            return
+        try:
+            authorize_repay(
+                db,
+                clock,
+                ids,
+                settings=config.settings,
+                run_id=run_id,
+                stage=stage,
+                subject=subject,
+                confirm_token=preview.confirm_token,
+                typed_confirmation=preview.typed_phrase,
+            )
+        except StudioError as exc:
+            _fail(str(exc))
     dag = Dag(_pipeline_specs(production))
     engine = Engine(
         db=db, repos=repos, dag=dag, clock=clock, config=config, ids=ids,
@@ -1202,10 +1397,10 @@ def resume(
 @gates_app.command("list")
 def gates_list(run_id: str | None = typer.Option(None, "--run", help="Filter by run id.")) -> None:
     """List pending gates."""
-    _, db, clock, ids, repos = _connect()
-    dag = _dag_for_pending(repos, run_id)
-    service = GateService(db, repos, clock, dag, ids)
-    pending = service.list_pending(run_id)
+    from studio.services import gates as svc_gates
+
+    svc = _svc()
+    pending = svc_gates.list_gates(svc, status="pending", run_id=run_id, ascending=True)
     if not pending:
         console.print("no pending gates")
         return
@@ -1213,7 +1408,14 @@ def gates_list(run_id: str | None = typer.Option(None, "--run", help="Filter by 
     for column in ("id", "run_id", "stage", "gate", "round", "created_at"):
         table.add_column(column)
     for gate in pending:
-        table.add_row(gate.id, gate.run_id, gate.stage, gate.gate, str(gate.round), gate.created_at)
+        table.add_row(
+            gate.id,
+            gate.run_id,
+            str(gate.payload.get("stage") or ""),
+            gate.gate,
+            str(gate.round),
+            gate.created_at,
+        )
     console.print(table)
 
 
@@ -1513,24 +1715,15 @@ def bible_proposals_accept(
     note: str = typer.Option("", "--note", help="Why it was accepted (audited)."),
 ) -> None:
     """Apply a pending proposal as a new bible version (refuses a stale base)."""
-    from studio.bible.proposal import accept_proposal
-    from studio.domain.errors import ProposalStale
+    from studio.services import bible as svc_bible
+    from studio.services.errors import ServiceError
 
-    config, db, clock, ids, repos = _connect()
-    migrate(db)
-    row = repos.proposals.get(proposal_id)
-    if row is None:
-        _fail(f"unknown proposal {proposal_id}")
-    run_id = _episode_run(repos, row.episode_id)
-    if run_id is None:
-        _fail(f"episode {row.episode_id} has no run; cannot build a context")
-    ctx = _run_context(config, db, clock, ids, repos, run_id)
+    svc = _svc(migrate_db=True)
     try:
-        result = accept_proposal(ctx, proposal_id, actor=f"operator:{note[:80]}")
-    except ProposalStale as exc:
+        res = svc_bible.accept(svc, _cli_ctx(), proposal_id=proposal_id, note=note)
+    except (ServiceError, StudioError) as exc:
         _fail(str(exc))
-    except StudioError as exc:
-        _fail(str(exc))
+    result = res.data
     console.print(
         f"accepted {result['proposal_id']}: bible is now v{result['version']}"
         f" ({'new version' if result['created'] else 'unchanged content'})"
@@ -1543,17 +1736,15 @@ def bible_proposals_reject(
     reason: str = typer.Option("", "--reason", help="Why it was rejected (audited)."),
 ) -> None:
     """Reject a pending proposal; the bible is untouched."""
-    from studio.bible.proposal import reject_proposal
+    from studio.services import bible as svc_bible
+    from studio.services.errors import ServiceError
 
-    config, db, clock, ids, repos = _connect()
-    migrate(db)
-    row = repos.proposals.get(proposal_id)
-    if row is None:
-        _fail(f"unknown proposal {proposal_id}")
-    run_id = _episode_run(repos, row.episode_id)
-    ctx = _run_context(config, db, clock, ids, repos, run_id or "")
-    result = reject_proposal(ctx, proposal_id, reason=reason)
-    console.print(f"rejected {result['proposal_id']}")
+    svc = _svc(migrate_db=True)
+    try:
+        res = svc_bible.reject(svc, _cli_ctx(), proposal_id=proposal_id, reason=reason)
+    except (ServiceError, StudioError) as exc:
+        _fail(str(exc))
+    console.print(f"rejected {res.data['proposal_id']}")
 
 
 @bible_app.command("propose")
@@ -1616,21 +1807,39 @@ def publish_mark(
     published_at: str | None = typer.Option(
         None, "--published-at", help="ISO-8601 timestamp (default: now)."
     ),
+    allow_non_final: bool = typer.Option(
+        False,
+        "--allow-non-final",
+        help="Allow publishing a non-final (sandbox/draft) export (requires --reason).",
+    ),
+    reason: str | None = typer.Option(
+        None,
+        "--reason",
+        help="Audited reason required with --allow-non-final.",
+    ),
     yes: bool = typer.Option(False, "--yes", help="Confirmed: this writes the published state."),
 ) -> None:
     """Record that a deliverable was published (needs a prior export)."""
-    from studio.retention.publish import mark_published
+    from studio.services import retention as svc_retention
+    from studio.services.errors import ServiceError
 
-    _config, db, clock, _ids, repos = _connect()
-    migrate(db)
+    svc = _svc(migrate_db=True)
     if not yes:
         _fail("aborted (nothing written) — re-run with --yes to record the publication")
     try:
-        result = mark_published(
-            repos, deliverable_id=deliverable_id, url=url, published_at=published_at, clock=clock
+        res = svc_retention.publish_mark(
+            svc,
+            _cli_ctx(),
+            deliverable_id=deliverable_id,
+            url=url,
+            published_at=published_at,
+            allow_non_final=allow_non_final,
+            reason=reason,
+            require_typed_episode=False,
         )
-    except StudioError as exc:
+    except (ServiceError, StudioError) as exc:
         _fail(str(exc))
+    result = res.data
     console.print(
         f"published {result['deliverable_id']} at {result['published_at']} -> {result['url']}"
     )
@@ -1647,14 +1856,14 @@ def _purge_plan_table(plan: Any) -> Table:
     table.add_column("count", justify="right")
     table.add_column("bytes", justify="right")
     table.add_column("rule")
-    for row in plan.summary():
+    for row in plan.items:
         table.add_row(
             str(row["class"]),
             str(row["count"]),
             f"{int(row['bytes']):,}",
             "; ".join(str(rule) for rule in row["rules"])[:120],
         )
-    table.add_row("[bold]total[/bold]", str(len(plan.items)), f"{plan.total_bytes:,}", "")
+    table.add_row("[bold]total[/bold]", str(plan.total_count), f"{plan.total_bytes:,}", "")
     return table
 
 
@@ -1663,17 +1872,17 @@ def purge_plan_cmd(
     episode: str = typer.Option(..., "--episode", help="Episode id."),
 ) -> None:
     """Show what a purge would delete for one episode. Deletes nothing."""
-    from studio.retention.plan import build_plan
+    from studio.services import retention as svc_retention
+    from studio.services.errors import ServiceError
 
-    config, db, clock, _ids, repos = _connect()
-    migrate(db)
+    svc = _svc(migrate_db=True)
     try:
-        plan = build_plan(repos, db, episode_id=episode, settings=config.settings, clock=clock)
-    except StudioError as exc:
+        plan = svc_retention.purge_plan(svc, episode_id=episode)
+    except (ServiceError, StudioError) as exc:
         _fail(str(exc))
     console.print(_purge_plan_table(plan))
     reasons = ", ".join(
-        f"{name}={count}" for name, count in sorted(plan.protected_reasons.items())
+        f"{name}={count}" for name, count in sorted(plan.protected_counts.items())
     )
     console.print(f"protected: {plan.protected} asset(s) ({reasons or 'none'})")
 
@@ -1682,59 +1891,53 @@ def purge_plan_cmd(
 def purge_run_cmd(
     episode: str = typer.Option(..., "--episode", help="Episode id."),
     yes: bool = typer.Option(False, "--yes", help="Confirmed: this deletes files."),
-    allow_repay_purged: bool = typer.Option(
-        False,
-        "--allow-repay-purged",
-        help="Allow a future provider call to re-pay for a purged asset (audited).",
-    ),
 ) -> None:
     """Delete a published episode's purgeable assets (dry run unless --yes)."""
-    from studio.retention.plan import build_plan
     from studio.retention.run import run_purge
+    from studio.services import retention as svc_retention
+    from studio.services.errors import ServiceError
 
-    config, db, clock, _ids, repos = _connect()
-    migrate(db)
+    svc = _svc(migrate_db=True)
     try:
-        plan = build_plan(repos, db, episode_id=episode, settings=config.settings, clock=clock)
-    except StudioError as exc:
+        plan = svc_retention.purge_plan(svc, episode_id=episode)
+    except (ServiceError, StudioError) as exc:
         _fail(str(exc))
     console.print(_purge_plan_table(plan))
     if not yes:
         result = run_purge(
-            repos, db, episode_id=episode, settings=config.settings, clock=clock, dry_run=True
+            svc.write.repos,
+            svc.write.db,
+            episode_id=episode,
+            settings=svc.settings,
+            clock=svc.clock,
+            dry_run=True,
         )
         console.print(
             f"dry run: {len(result.deleted)} file(s), {result.deleted_bytes:,} bytes "
             "would be deleted — re-run with --yes to delete"
         )
         return
-    if allow_repay_purged:
-        repos.audit.append(
-            actor="operator",
-            entity=f"episode:{episode}",
-            event="s15_purge_allow_repay",
-            payload={"note": "--allow-repay-purged acknowledged at purge time"},
-        )
     try:
-        result = run_purge(
-            repos, db, episode_id=episode, settings=config.settings, clock=clock, dry_run=False
+        res = svc_retention.purge_run(
+            svc, _cli_ctx(), episode_id=episode, require_typed_prefix=False
         )
-    except StudioError as exc:
+    except (ServiceError, StudioError) as exc:
         _fail(str(exc))
+    d = res.data
     console.print(
-        f"deleted {len(result.deleted)} file(s), {result.deleted_bytes:,} bytes "
-        f"({', '.join(sorted({item.purge_class for item in result.deleted})) or 'nothing'})"
+        f"deleted {int(d['deleted_count'])} file(s), {int(d['deleted_bytes']):,} bytes "
+        f"({', '.join(d['deleted_classes']) or 'nothing'})"
     )
-    if result.newly_protected:
+    if int(d["newly_protected"]):
         console.print(
-            f"[yellow]skipped {len(result.newly_protected)} asset(s) that became "
+            f"[yellow]skipped {int(d['newly_protected'])} asset(s) that became "
             "protected while the plan was reviewed[/yellow]"
         )
-    if result.missing:
-        console.print(f"already gone: {len(result.missing)} file(s) (resumable)")
-    if not result.ok:
+    if int(d["missing"]):
+        console.print(f"already gone: {int(d['missing'])} file(s) (resumable)")
+    if not d["ok"]:
         console.print(
-            f"[red]locked, skipped: {len(result.skipped_locked)} file(s)[/red] "
+            f"[red]locked, skipped: {len(d['skipped_locked'])} file(s)[/red] "
             "(a held handle; close the app and re-run)"
         )
         raise typer.Exit(code=1)
@@ -1745,19 +1948,31 @@ def purge_gc_cmd(
     yes: bool = typer.Option(False, "--yes", help="Confirmed: this deletes orphans."),
 ) -> None:
     """Remove CAS orphans, data/tmp scratch and stale .tmp-* export directories."""
-    from studio.retention.run import run_gc
+    from studio.services import retention as svc_retention
+    from studio.services.errors import ServiceError
 
-    config, db, clock, _ids, repos = _connect()
-    migrate(db)
-    result = run_gc(
-        repos, db, settings=config.settings, clock=clock, dry_run=not yes
-    )
+    svc = _svc(migrate_db=True)
+    try:
+        if not yes:
+            gc_p = svc_retention.gc_plan(svc)
+            candidates = {
+                "cas_orphan": len(gc_p.cas_orphans),
+                "scratch": len(gc_p.scratch_files),
+                "export_tmp": len(gc_p.export_tmp_dirs),
+            }
+            removed = {k: 0 for k in candidates}
+        else:
+            res = svc_retention.gc_run(svc, _cli_ctx())
+            candidates = res.data["candidates"]
+            removed = res.data["removed"]
+    except (ServiceError, StudioError) as exc:
+        _fail(str(exc))
     table = Table(title="purge gc" + (" (dry run)" if not yes else ""))
     table.add_column("class")
     table.add_column("candidates", justify="right")
     table.add_column("removed", justify="right")
-    for key in result["candidates"]:
-        table.add_row(key, str(result["candidates"][key]), str(result["removed"][key]))
+    for key in candidates:
+        table.add_row(key, str(candidates[key]), str(removed[key]))
     console.print(table)
     if not yes:
         console.print("dry run: nothing deleted — re-run with --yes to delete")
@@ -1978,8 +2193,10 @@ def gates_show(
 @budget_app.command("status")
 def budget_status() -> None:
     """Show all budget rows with hold and kill-switch state."""
-    _, _, _clock, _, repos = _connect()
-    rows = repos.budgets.list_all()
+    from studio.services import budget as svc_budget
+
+    svc = _svc()
+    rows = svc_budget.all_budget_rows(svc)
     if not rows:
         console.print("no budget rows yet")
         return
@@ -1987,14 +2204,13 @@ def budget_status() -> None:
     for column in ("scope", "scope_ref", "cap_usd", "held_usd", "kill_switch"):
         table.add_column(column)
     for row in rows:
-        held = repos.budgets.held_musd(row.scope, row.scope_ref)
-        cap = musd_to_usd(row.cap_musd) if row.cap_musd is not None else "∞"
+        cap = musd_to_usd(row["cap_musd"]) if row["cap_musd"] is not None else "∞"
         table.add_row(
-            row.scope,
-            row.scope_ref,
+            str(row["scope"]),
+            str(row["scope_ref"]),
             str(cap),
-            str(musd_to_usd(held)),
-            "TRIPPED" if row.kill_switch_tripped else "ok",
+            str(musd_to_usd(int(row["held_musd"]))),
+            "TRIPPED" if row["kill_switch_tripped"] else "ok",
         )
     console.print(table)
 
@@ -2006,20 +2222,17 @@ def budget_reset(
     cap: float | None = typer.Option(None, "--cap", help="New cap in USD."),
 ) -> None:
     """Reset a tripped kill switch (optionally raising the cap)."""
-    config, db, clock, ids, _repos = _connect()
-    from studio.core.budget import LedgerService
+    from studio.services import budget as svc_budget
+    from studio.services.errors import ServiceError
 
+    svc = _svc(migrate_db=True)
     try:
-        scope_enum = BudgetScope(scope.strip().lower())
-    except ValueError:
-        _fail(f"unknown scope {scope!r}")
-    new_cap = usd_to_musd(str(cap)) if cap is not None else None
-    ledger = LedgerService(db, clock, config.settings, ids)
-    try:
-        ledger.reset_kill_switch(scope_enum.value, ref, new_cap)
-    except StudioError as exc:
+        res = svc_budget.killswitch_reset(
+            svc, _cli_ctx(), scope=scope, ref=ref, cap_usd=cap
+        )
+    except (ServiceError, StudioError) as exc:
         _fail(str(exc))
-    console.print(f"kill switch reset for {scope_enum.value}:{ref}")
+    console.print(f"kill switch reset for {res.data['scope']}:{res.data['ref']}")
 
 
 # ==================================================================
@@ -4330,6 +4543,9 @@ def _write_smoke_artifacts(
 @encode_app.command("probe")
 def encode_probe(
     use_cache: bool = typer.Option(True, "--cache/--no-cache", help="Reuse the probe cache."),
+    verbose: bool = typer.Option(
+        False, "--verbose", help="Print probe argv and full redacted stderr."
+    ),
 ) -> None:
     """Probe NVENC with a real encode and print the resolved encoder.
 
@@ -4345,6 +4561,7 @@ def encode_probe(
     cache_file = config.settings.encode.probe.cache_file
     cache_path = Path(cache_file) if Path(cache_file).is_absolute() else _home() / cache_file
     version = ".".join(str(part) for part in _run_async(ffmpeg_version()))
+    traces: list[dict[str, object]] = []
     try:
         resolution = _run_async(
             resolve_encoder(
@@ -4354,9 +4571,21 @@ def encode_probe(
                 cache_path=cache_path if use_cache else None,
                 ffmpeg_version=version,
                 driver=driver_string(),
+                traces_out=traces,
             )
         )
     except StudioError as exc:
+        if verbose and traces:
+            for trace in traces:
+                console.print(f"probe [{trace.get('geometry')}]:")
+                raw_argv = trace.get("argv")
+                argv_str = (
+                    " ".join(str(a) for a in raw_argv)
+                    if isinstance(raw_argv, (list, tuple))
+                    else str(raw_argv or "")
+                )
+                console.print(f"  argv: {argv_str}")
+                console.print(f"  stderr: {trace.get('stderr') or '(empty)'}")
         _fail(str(exc))
     console.print(f"encoder: [bold]{resolution.profile.name}[/bold]")
     console.print(f"reason:  {resolution.reason}")
@@ -4370,6 +4599,17 @@ def encode_probe(
         else "cache: disabled"
     )
     console.print(f"geometries: {', '.join(f'{w}x{h}' for w, h in geometries)}")
+    if verbose:
+        for trace in resolution.probe_traces:
+            console.print(f"probe [{trace.get('geometry')}]:")
+            raw_argv = trace.get("argv")
+            argv_str = (
+                " ".join(str(a) for a in raw_argv)
+                if isinstance(raw_argv, (list, tuple))
+                else str(raw_argv or "")
+            )
+            console.print(f"  argv: {argv_str}")
+            console.print(f"  stderr: {trace.get('stderr') or '(empty)'}")
 
 
 def main() -> None:  # pragma: no cover

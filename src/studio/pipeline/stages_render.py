@@ -660,6 +660,8 @@ class AssembleHandler:
         )
         await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
         started = ctx.clock.now()
+        container = str(settings.assemble.segment_container)
+        timescale = int(getattr(settings.assemble, "video_track_timescale", 90000))
         parts: list[Path] = []
         geometry_report: list[dict[str, Any]] = []
         for shot in plan.shots:
@@ -687,18 +689,21 @@ class AssembleHandler:
                 profile=profile,
                 fps=fps,
                 root=work_dir / "segments",
-                container=str(settings.assemble.segment_container),
+                container=container,
+                video_track_timescale=timescale,
             )
             parts.append(result.path)
             geometry_report.append(
                 {"shot_id": shot.shot_id, **fit.report(), "reused": result.reused}
             )
 
+        join_ext = ".mp4" if container == "mp4" else (".mkv" if container == "mkv" else ".ts")
         joined = await join_segments(
             parts,
-            work_dir / "joined.mkv",
+            work_dir / f"joined{join_ext}",
             max_inputs=int(settings.assemble.max_inputs_per_graph),
             work_dir=work_dir / "join",
+            video_track_timescale=timescale if container == "mp4" else None,
         )
         cas = ContentStore(Path(settings.paths.cas), ctx.db, ctx.clock)
         master_path = cas.resolve(plan.master_sha)
@@ -710,6 +715,7 @@ class AssembleHandler:
             audio_bitrate_k=int(plan.preset.audio.bitrate_k),
             sample_rate=int(plan.preset.audio.sample_rate),
             channels=int(plan.preset.audio.channels),
+            video_track_timescale=timescale,
         )
 
         from studio.video.analysis import probe_frames

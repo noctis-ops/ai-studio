@@ -65,7 +65,7 @@ def _replace_conformed(env, shot, *, size: str, frames: int = 120) -> str:
     from studio.core.cas import ContentStore
 
     cas = ContentStore(Path(env.config.settings.paths.cas), env.db, env.clock)
-    with cas.db.connect() as conn:  # pragma: no cover - defensive
+    with cas.db.connect() as conn:
         conn.execute("SELECT 1")
     asset = cas.put_file(path, kind="video", ext="mp4", retention="intermediate", move=True)
     assert asset.sha256 == digest
@@ -86,6 +86,7 @@ def _rerun_s11(env) -> None:
 
 
 def test_asm_01_render_frames_and_report(tmp_path, monkeypatch):
+    """T-ASM-01, T-ASM-03: render frames, A/V stream presence, and render report match timeline."""
     async def scenario() -> None:
         env = await _run_complete(tmp_path, monkeypatch, "asm-01")
         output = _s11_output(env)
@@ -122,6 +123,7 @@ def test_asm_01_render_frames_and_report(tmp_path, monkeypatch):
 
 
 def test_asm_04_aspect_beyond_tolerance_fails(tmp_path, monkeypatch):
+    """T-ASM-04: aspect beyond tolerance fails closed."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="asm-04")
         await run_to_g2(env)
@@ -173,6 +175,7 @@ def test_asm_04_within_tolerance_records_crop_loss(tmp_path, monkeypatch):
 
 
 def test_asm_05_cache_and_profile_hash(tmp_path, monkeypatch):
+    """T-ASM-05: cache hit skips re-render and profile hash changes key."""
     async def scenario() -> None:
         env = await _run_complete(tmp_path, monkeypatch, "asm-05")
         handler = AssembleHandler()
@@ -198,7 +201,7 @@ def test_asm_05_cache_and_profile_hash(tmp_path, monkeypatch):
 
 
 def test_asm_06_j_cut_refused_at_s9_and_s11(tmp_path, monkeypatch):
-    """Both the loader and the stage guards refuse a non-zero j-cut."""
+    """T-ASM-06: Both the loader and the stage guards refuse a non-zero j-cut."""
     from types import SimpleNamespace
 
     from studio.config.settings import Settings
@@ -219,6 +222,7 @@ def test_asm_06_j_cut_refused_at_s9_and_s11(tmp_path, monkeypatch):
 
 
 def test_asm_07_s6_columns_unchanged(tmp_path, monkeypatch):
+    """T-ASM-07: S6 locked columns are unchanged after S9/S11."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="asm-07")
         await run_to_g2(env)
@@ -242,6 +246,7 @@ def test_asm_07_s6_columns_unchanged(tmp_path, monkeypatch):
 
 
 def test_asm_08_s11_makes_no_provider_calls(tmp_path, monkeypatch):
+    """T-ASM-08: S11 makes zero provider calls."""
     async def scenario() -> None:
         env = await _run_complete(tmp_path, monkeypatch, "asm-08")
         calls = env.db.connect().execute(
@@ -254,6 +259,7 @@ def test_asm_08_s11_makes_no_provider_calls(tmp_path, monkeypatch):
 
 
 def test_asm_09_insufficient_disk(tmp_path, monkeypatch):
+    """T-ASM-09: assemble_plan detects InsufficientDisk during preflight."""
     async def scenario() -> None:
         env = await _run_complete(tmp_path, monkeypatch, "asm-09")
         ctx = env.worker.engine.context_for(env.run_row.id)

@@ -225,6 +225,25 @@ class EpisodeClosed(StudioError):
 class AssetPurged(StudioError):
     """A cache hit points at a purged asset; fail closed, call no provider (§H5.6)."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        sha: str = "",
+        kind: str = "",
+        stage: str = "",
+        subject: str = "",
+        cache_key: str = "",
+        estimated_repay_musd: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.sha = sha
+        self.kind = kind
+        self.stage = stage
+        self.subject = subject
+        self.cache_key = cache_key
+        self.estimated_repay_musd = estimated_repay_musd
+
 
 class ExportNotReady(StudioError):
     """An export was requested for a deliverable with no approved render."""
@@ -240,3 +259,14 @@ class ProposalInvalid(StudioError):
 
 class ProposalStale(StudioError):
     """The bible version moved since the proposal's `base_bible_version`."""
+
+
+# ---- Phase 6 ---------------------------------------------------------------
+
+
+class LockHeldError(StudioError):
+    """Another worker already holds the single-instance worker lock."""
+
+
+class GcRefused(StudioError):
+    """Garbage collection refused because a worker or run is active (§H6.1)."""

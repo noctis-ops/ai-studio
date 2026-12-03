@@ -82,6 +82,7 @@ def _settings(tmp_path, monkeypatch):
     ],
 )
 def test_geo_01_table(src, dst, expect_scale, tol):
+    """T-GEO-01: table-driven fit_plan checks across aspect ratios."""
     plan = fit_plan(*src, *dst, tol_pct=tol)
     assert (plan.dst_w, plan.dst_h) == dst
     assert plan.scale_w >= dst[0] and plan.scale_h >= dst[1]
@@ -201,6 +202,7 @@ def _resolve(tmp_path, settings, runner, **kwargs):
 
 
 def test_enc_01_nvenc_ok(tmp_path, monkeypatch):
+    """T-ENC-01: fake-runner encoder probe succeeds and caches per geometry."""
     settings = _settings(tmp_path, monkeypatch)
     runner = FakeRunner()
     resolution = _resolve(tmp_path, settings, runner)
@@ -396,7 +398,7 @@ def driver_available() -> bool:
 
 
 def test_enc_02_live_nvenc_opt_in(tmp_path, monkeypatch):
-    """Opt-in local probe (free, no network): verifies a real NVENC encode."""
+    """T-ENC-02: opt-in local probe verifies a real NVENC encode."""
     import os
 
     if os.environ.get("STUDIO_LIVE_NVENC") != "1":
@@ -502,6 +504,7 @@ def _runs(values: list[int]) -> list[int]:
 
 
 def test_asm_01_frame_run_lengths_survive_segment_boundaries(tmp_path, monkeypatch):
+    """T-ASM-01: per-frame signalstats run-lengths survive segment boundaries."""
     settings = _settings(tmp_path, monkeypatch)
     profile = x264_profile(settings)
     clips = [
@@ -546,6 +549,7 @@ def test_asm_01_frame_run_lengths_survive_segment_boundaries(tmp_path, monkeypat
 
 
 def test_asm_01_segment_reuse_and_profile_change(tmp_path, monkeypatch):
+    """T-CRASH-05: segment sidecar reuse survives crash/resume and invalidates on profile change."""
     settings = _settings(tmp_path, monkeypatch)
     profile = x264_profile(settings)
     clip = _make_clip(tmp_path / "in" / "clip.mp4", color="black", frames=6)
@@ -572,6 +576,7 @@ def test_asm_01_segment_reuse_and_profile_change(tmp_path, monkeypatch):
 
 
 def test_asm_02_chunked_join_and_awkward_paths(tmp_path, monkeypatch):
+    """T-ASM-02: chunked join handles awkward/non-ASCII paths within graph bounds."""
     settings = _settings(tmp_path, monkeypatch)
     profile = x264_profile(settings)
     awkward = tmp_path / "in dir" / "it's كليب"

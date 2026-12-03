@@ -70,7 +70,8 @@ def test_phase5_settings_sections_load(tmp_path, monkeypatch):
     assert settings.encode.encoder == "auto"
     assert settings.encode.nvenc.cq == 19
     assert settings.encode.probe.cache_file.endswith("encoder_probe.json")
-    assert settings.assemble.segment_container == "mkv"
+    assert settings.assemble.segment_container == "mp4"
+    assert settings.assemble.video_track_timescale == 90000
     assert settings.assemble.max_inputs_per_graph == 24
     assert settings.assemble.av_sync.fail_ms > settings.assemble.av_sync.warn_ms
     assert settings.animatic.short_side_px == 540
@@ -88,7 +89,7 @@ def test_phase5_settings_sections_load(tmp_path, monkeypatch):
         ({"qc": {"render": {"true_peak_warn_db": -0.5, "true_peak_fail_db": -1.0}}}, "true_peak"),
         ({"export": {"root": "exports", "draft_root": "exports"}}, "draft_root"),
         ({"encode": {"encoder": "x265"}}, "encode.encoder"),
-        ({"assemble": {"segment_container": "mp4"}}, "segment_container"),
+        ({"assemble": {"segment_container": "avi"}}, "segment_container"),
     ],
 )
 def test_phase5_settings_validation(tmp_path, monkeypatch, overrides, fragment):
@@ -111,6 +112,7 @@ def _write_presets(home: Path, mutate) -> Path:
 
 
 def test_export_presets_cover_every_channel(tmp_path, monkeypatch):
+    """T-EXP-04: export presets cover every configured channel."""
     _home, config = _config(tmp_path, monkeypatch)
     assert set(config.presets.channels) == set(config.channels.channels)
     preset = config.presets.for_channel("short_ar_tall")
@@ -223,9 +225,10 @@ def _seed(db: Database) -> None:
 
 
 def test_migration_007_upgrades_legacy_rows(tmp_path):
+    """T-MIG-01: migration 007 upgrades a 004-seeded legacy DB cleanly."""
     db, _legacy = _legacy_db(tmp_path)
     _seed(db)
-    assert migrate(db) == [7]
+    assert migrate(db) == [7, 8]
     conn = db.connect()
     # H5.7: the metadata round is re-kinded, the render round is not.
     gates = {row["id"]: (row["gate"], row["stage"]) for row in conn.execute(

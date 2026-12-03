@@ -59,7 +59,7 @@ class SegmentResult:
 
 
 def segment_path(root: Path, spec: SegmentSpec, container: str) -> Path:
-    suffix = ".mkv" if container == "mkv" else ".ts"
+    suffix = ".mp4" if container == "mp4" else (".mkv" if container == "mkv" else ".ts")
     return root / f"{spec.stem()}{suffix}"
 
 
@@ -89,6 +89,7 @@ def sidecar_matches(
     spec: SegmentSpec,
     profile: EncoderProfile,
     container: str,
+    video_track_timescale: int = 90000,
 ) -> bool:
     if sidecar is None:
         return False
@@ -98,6 +99,10 @@ def sidecar_matches(
         and sidecar.get("profile_hash") == profile.profile_hash
         and sidecar.get("assembler_version") == ASSEMBLER_VERSION
         and sidecar.get("container") == container
+        and (
+            container != "mp4"
+            or int(sidecar.get("video_track_timescale", 0)) == int(video_track_timescale)
+        )
         and sidecar.get("shot_id") == spec.shot_id
         and float(sidecar.get("speed_factor", 1.0)) == float(spec.speed_factor)
         and int(sidecar.get("hold_frames", 0)) == int(spec.hold_frames)
@@ -122,9 +127,15 @@ def segment_filter(spec: SegmentSpec, plan: FitPlan, *, fps: int) -> str:
 
 
 def segment_args(
-    spec: SegmentSpec, plan: FitPlan, profile: EncoderProfile, *, fps: int
+    spec: SegmentSpec,
+    plan: FitPlan,
+    profile: EncoderProfile,
+    *,
+    fps: int,
+    container: str = "mp4",
+    video_track_timescale: int = 90000,
 ) -> list[str]:
-    return [
+    args = [
         "-hide_banner",
         "-loglevel", "error",
         "-y",
@@ -134,8 +145,11 @@ def segment_args(
         "-frames:v", str(spec.clip_frames),
         "-r", str(fps),
         *profile.args,
-        "-map_metadata", "-1",
     ]
+    if container == "mp4":
+        args.extend(["-bf", "0", "-video_track_timescale", str(int(video_track_timescale))])
+    args.extend(["-map_metadata", "-1"])
+    return args
 
 
 async def render_segment(
@@ -145,13 +159,18 @@ async def render_segment(
     profile: EncoderProfile,
     fps: int,
     root: Path,
-    container: str = "mkv",
+    container: str = "mp4",
+    video_track_timescale: int = 90000,
     reuse: bool = True,
     timeout_s: float = 300.0,
 ) -> SegmentResult:
     out = segment_path(root, spec, container)
     if reuse and out.exists() and sidecar_matches(
-        sidecar=load_sidecar(out), spec=spec, profile=profile, container=container
+        sidecar=load_sidecar(out),
+        spec=spec,
+        profile=profile,
+        container=container,
+        video_track_timescale=video_track_timescale,
     ):
         sidecar = load_sidecar(out) or {}
         return SegmentResult(
@@ -162,7 +181,17 @@ async def render_segment(
         )
     await asyncio.to_thread(root.mkdir, parents=True, exist_ok=True)
     sidecar_path(out).unlink(missing_ok=True)
-    args = [*segment_args(spec, plan, profile, fps=fps), str(out)]
+    args = [
+        *segment_args(
+            spec,
+            plan,
+            profile,
+            fps=fps,
+            container=container,
+            video_track_timescale=video_track_timescale,
+        ),
+        str(out),
+    ]
     await run_ffmpeg(args, timeout_s=timeout_s)
     frames = await _count_frames(out)
     if frames != spec.clip_frames:
@@ -177,6 +206,7 @@ async def render_segment(
         "profile_hash": profile.profile_hash,
         "assembler_version": ASSEMBLER_VERSION,
         "container": container,
+        "video_track_timescale": int(video_track_timescale),
         "geometry": plan.report(),
         "speed_factor": float(spec.speed_factor),
         "hold_frames": int(spec.hold_frames),
@@ -237,7 +267,14 @@ async def render_still_segment(
     return out
 
 
-async def _concat_once(parts: list[Path], out: Path, *, work_dir: Path, timeout_s: float) -> None:
+async def _concat_once(
+    parts: list[Path],
+    out: Path,
+    *,
+    work_dir: Path,
+    timeout_s: float,
+    video_track_timescale: int | None = None,
+) -> None:
     """Codec-copy concat of <= max_inputs_per_graph parts into ``out``."""
     await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
     list_path = write_concat_list(work_dir / f"{out.stem}.concat.txt", parts)
@@ -249,9 +286,10 @@ async def _concat_once(parts: list[Path], out: Path, *, work_dir: Path, timeout_
         "-safe", "0",
         "-i", str(list_path),
         "-c", "copy",
-        "-map_metadata", "-1",
-        str(out),
     ]
+    if out.suffix.lower() == ".mp4" and video_track_timescale is not None:
+        args.extend(["-video_track_timescale", str(int(video_track_timescale))])
+    args.extend(["-map_metadata", "-1", str(out)])
     await run_ffmpeg(args, timeout_s=timeout_s)
 
 
@@ -262,6 +300,7 @@ async def join_segments(
     max_inputs: int,
     work_dir: Path,
     timeout_s: float = 600.0,
+    video_track_timescale: int | None = None,
 ) -> Path:
     """Join with the concat demuxer, chunked so no graph exceeds ``max_inputs``."""
     if not parts:
@@ -279,14 +318,26 @@ async def join_segments(
                 chunked.append(chunk[0])
                 continue
             intermediate = work_dir / f"join-{level}-{start // max_inputs:04d}{out.suffix}"
-            await _concat_once(chunk, intermediate, work_dir=work_dir, timeout_s=timeout_s)
+            await _concat_once(
+                chunk,
+                intermediate,
+                work_dir=work_dir,
+                timeout_s=timeout_s,
+                video_track_timescale=video_track_timescale,
+            )
             chunked.append(intermediate)
         current = chunked
         level += 1
     if len(current) == 1:
         await asyncio.to_thread(_replace, current[0], out)
     else:
-        await _concat_once(current, out, work_dir=work_dir, timeout_s=timeout_s)
+        await _concat_once(
+            current,
+            out,
+            work_dir=work_dir,
+            timeout_s=timeout_s,
+            video_track_timescale=video_track_timescale,
+        )
     return out
 
 
@@ -302,6 +353,7 @@ async def mux_audio(
     audio_bitrate_k: int,
     sample_rate: int,
     channels: int,
+    video_track_timescale: int = 90000,
     timeout_s: float = 600.0,
 ) -> Path:
     """Mux the mastered audio into the joined video. No audio filters beyond fmt."""
@@ -327,6 +379,7 @@ async def mux_audio(
         "-bsf:v",
         "h264_metadata=colour_primaries=1:transfer_characteristics=1:"
         "matrix_coefficients=1:video_full_range_flag=0",
+        "-video_track_timescale", str(int(video_track_timescale)),
         "-c:a", "aac",
         "-b:a", f"{audio_bitrate_k}k",
         "-ar", str(sample_rate),

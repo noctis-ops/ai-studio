@@ -70,6 +70,7 @@ def _valid_payload(scene_id: str, character: str = "نُور") -> dict:
 
 
 def test_bib_01_validator_rejects_unknown_scene_id():
+    """T-BIB-01: proposal schema and evidence validation reject unknown scene_id."""
     with pytest.raises(ProposalInvalid, match="unknown scene or shot id"):
         validate_proposal(
             _valid_payload("not-a-scene"),
@@ -135,6 +136,7 @@ def test_bib_01_apply_is_pure_and_cited():
 
 
 def test_bib_02_run_creates_pending_and_accept_bumps_version(tmp_path, monkeypatch):
+    """T-BIB-02: never auto-applied; accept bumps version and stale base is refused."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="bib-02")
         await drain(env)
@@ -203,6 +205,7 @@ def test_bib_02_run_creates_pending_and_accept_bumps_version(tmp_path, monkeypat
 
 
 def test_bib_04_changed_script_reblocks_the_paid_stage(tmp_path, monkeypatch):
+    """T-BIB-04: blocked before G1 gate ancestry clears."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="bib-04")
         await drain(env)
@@ -239,6 +242,7 @@ def test_bib_04_changed_script_reblocks_the_paid_stage(tmp_path, monkeypatch):
 
 
 def test_bib_03_resume_never_double_pays(tmp_path, monkeypatch):
+    """T-BIB-03: crash points never double-pay beyond declared windows."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="bib-03")
         await drain(env)

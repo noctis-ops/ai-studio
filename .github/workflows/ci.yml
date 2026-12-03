@@ -29,7 +29,7 @@ jobs:
         uses: FedericoCarboni/setup-ffmpeg@36c6454b5a2348e7794ba2d82a21506605921e3d
 
       - name: Install package
-        run: python -m pip install --upgrade pip && python -m pip install -e .[dev,providers]
+        run: python -m pip install --upgrade pip && python -m pip install -e .[dev,providers,ui]
 
       - name: Check ffmpeg capabilities (D3)
         run: python scripts/check_ffmpeg.py
@@ -40,6 +40,9 @@ jobs:
       - name: Mypy
         run: mypy
 
+      - name: Mandatory test IDs (Phase 6 H6.0)
+        run: python scripts/check_test_ids.py
+
       - name: Tests (with coverage gate)
         run: >-
           python -m pytest tests/ -q -m "not slow"
@@ -47,7 +50,7 @@ jobs:
           --cov=studio.audio --cov=studio.providers.tts
           --cov=studio.qc --cov=studio.video --cov=studio.media --cov=studio.providers
           --cov=studio.assemble --cov=studio.export --cov=studio.retention
-          --cov=studio.bible
+          --cov=studio.bible --cov=studio.services --cov=studio.ui
           --cov-report=term-missing --cov-report=json --cov-fail-under=91
 
       - name: Per-module coverage floors (Phase 5 §Q)

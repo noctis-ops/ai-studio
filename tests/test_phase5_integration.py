@@ -143,6 +143,7 @@ def _s6_snapshot(env) -> dict[str, tuple]:
 
 
 def test_eng_17_demo_dag_through_s13(tmp_path, monkeypatch):
+    """T-ENG-17: sandbox demo DAG runs through S13 with real handlers and ffmpeg."""
     async def scenario() -> dict:
         env = _demo_env(tmp_path, monkeypatch)
         await env.worker.run(until_idle=True)
@@ -202,8 +203,8 @@ def test_eng_17_demo_dag_through_s13(tmp_path, monkeypatch):
 
 
 def test_eng_18_no_paid_call_before_its_gates(tmp_path, monkeypatch):
-    """Gates are approved strictly G1 → G0 → G2 → G3 and each blocks the spend
-    of the stage it guards (nothing downstream runs on an unapproved gate)."""
+    """T-ENG-18: gates are approved strictly G1 -> G0 -> G2 -> G3 and each blocks
+    the spend of the stage it guards (nothing downstream runs on an unapproved gate)."""
 
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="eng-18")
@@ -279,6 +280,7 @@ def test_eng_18_no_paid_call_before_its_gates(tmp_path, monkeypatch):
 
 
 def test_eng_19_two_languages_double_the_per_language_work(tmp_path, monkeypatch):
+    """T-ENG-19: --languages ar,en doubles TTS/mix/render/export, not image/video."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="eng-19", languages=("ar", "en"))
         await drain(env)
@@ -315,7 +317,7 @@ def test_eng_19_two_languages_double_the_per_language_work(tmp_path, monkeypatch
 
 
 def test_cli_05_new_commands_refuse_without_yes(tmp_path, monkeypatch):
-    """Every destructive/paid Phase 5 command refuses without `--yes`."""
+    """T-CLI-05: every destructive/paid Phase 5 command refuses without `--yes`."""
 
     async def prepare():
         env = await _prepared(tmp_path, monkeypatch)

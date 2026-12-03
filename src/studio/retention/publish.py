@@ -56,6 +56,8 @@ def mark_published(
     published_at: str | None = None,
     clock: Any,
     actor: str = "operator",
+    allow_non_final: bool = False,
+    reason: str | None = None,
 ) -> dict[str, Any]:
     """Record a publication; returns what changed (deliverable + episode)."""
     deliverable = repos.content.get_deliverable(deliverable_id)
@@ -68,20 +70,45 @@ def mark_published(
         raise StudioError(
             f"deliverable {deliverable_id} has no export yet; run `studio export` first"
         )
+    latest_export = exports[-1]
+    if latest_export.profile != "final":
+        if not allow_non_final:
+            raise StudioError(
+                f"deliverable {deliverable_id} latest export has profile {latest_export.profile!r} "
+                "(non-final); pass --allow-non-final --reason ... to publish"
+            )
+        if not (reason and reason.strip()):
+            raise StudioError("--allow-non-final requires a non-empty --reason")
     stamp = parse_published_at(published_at, clock=clock)
     repos.content.set_deliverable_published(
         deliverable_id, published_at=stamp, published_url=url.strip()
     )
+    payload: dict[str, Any] = {
+        "deliverable_id": deliverable_id,
+        "url": url.strip(),
+        "published_at": stamp,
+        "export_dir": latest_export.dir_path,
+        "export_profile": latest_export.profile,
+    }
+    if latest_export.profile != "final" and allow_non_final:
+        payload["allow_non_final"] = True
+        payload["reason"] = (reason or "").strip()
+        repos.audit.append(
+            actor=actor,
+            entity=f"deliverable:{deliverable_id}",
+            event="s15_publish_non_final_allowed",
+            payload={
+                "deliverable_id": deliverable_id,
+                "export_id": latest_export.id,
+                "export_profile": latest_export.profile,
+                "reason": (reason or "").strip(),
+            },
+        )
     repos.audit.append(
         actor=actor,
         entity=f"deliverable:{deliverable_id}",
         event="s15_publish_mark",
-        payload={
-            "deliverable_id": deliverable_id,
-            "url": url.strip(),
-            "published_at": stamp,
-            "export_dir": exports[-1].dir_path,
-        },
+        payload=payload,
     )
 
     track = repos.content.get_track(deliverable.track_id)

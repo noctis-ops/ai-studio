@@ -89,6 +89,8 @@ class RetentionSettings(_Strict):
     keep_narration_audio_days: int = Field(default=30, ge=0)
     # Phase 5 §F: assets of non-accepted attempts older than this may be purged.
     rejected_attempt_days: int = Field(default=7, ge=0)
+    # Phase 6 §H6.1: uncalibrated grace window before CAS orphans / scratch are GC'd.
+    gc_grace_minutes: int = Field(default=60, ge=0)
 
 
 class DoctorSettings(_Strict):
@@ -383,7 +385,8 @@ class AvSyncSettings(_Strict):
 
 
 class AssembleSettings(_Strict):
-    segment_container: Literal["mkv", "ts"] = "mkv"
+    segment_container: Literal["mp4", "mkv", "ts"] = "mp4"
+    video_track_timescale: int = Field(default=90000, ge=1000)
     max_inputs_per_graph: int = Field(default=24, ge=1)
     geometry_tolerance_pct: float = Field(default=2.0, gt=0)
     min_free_disk_factor: float = Field(default=2.5, gt=0)
@@ -402,6 +405,7 @@ class RenderQcSettings(_Strict):
     duration_tolerance_frames: int = Field(default=1, ge=0)
     true_peak_warn_db: float = -1.0
     true_peak_fail_db: float = -0.3
+    pts_jitter_ms: float = Field(default=0.5, gt=0.0)
 
 
 class QcRootSettings(_Strict):
@@ -421,6 +425,15 @@ class BibleProposalsSettings(_Strict):
 
 class BibleSettings(_Strict):
     proposals: BibleProposalsSettings = BibleProposalsSettings()
+
+
+class UiSettings(_Strict):
+    host: str = "127.0.0.1"
+    port: int = Field(default=8501, ge=1, le=65535)
+    refresh_s: int = Field(default=3, ge=1)
+    inline_video_max_mb: int = Field(default=250, ge=1)
+    table_page_size: int = Field(default=50, ge=1)
+    typed_confirm_above_usd: float = Field(default=5.0, ge=0.0)
 
 
 def _dedupe(values: list[str], *, what: str) -> list[str]:
@@ -462,6 +475,7 @@ class Settings(_Strict):
     qc: QcRootSettings = QcRootSettings()
     export: ExportSettings = ExportSettings()
     bible: BibleSettings = BibleSettings()
+    ui: UiSettings = UiSettings()
 
     @model_validator(mode="after")
     def _check_cross_field(self) -> Settings:
