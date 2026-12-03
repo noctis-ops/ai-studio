@@ -35,6 +35,7 @@ class Worker:
         *,
         worker_id: str | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        on_heartbeat: Callable[[], None] | None = None,
     ) -> None:
         self.db = db
         self.engine = engine
@@ -48,6 +49,7 @@ class Worker:
         self._max_concurrency = int(config.settings.worker.max_concurrency)
         self._sem = asyncio.Semaphore(self._max_concurrency)
         self._sleep = sleep
+        self._on_heartbeat = on_heartbeat
 
     # ==================================================================
 
@@ -73,6 +75,9 @@ class Worker:
 
             job = await asyncio.to_thread(self.repos.jobs.claim, self.worker_id)
             if job is None:
+                if self._on_heartbeat is not None:
+                    with suppress(Exception):
+                        self._on_heartbeat()
                 if inflight:
                     done, inflight = await asyncio.wait(
                         inflight, return_when=asyncio.FIRST_COMPLETED
@@ -127,3 +132,6 @@ class Worker:
                     await asyncio.to_thread(self.repos.jobs.heartbeat, job_id, self.worker_id)
                 except Exception:
                     logger.warning("heartbeat failed for job %s", job_id)
+                if self._on_heartbeat is not None:
+                    with suppress(Exception):
+                        self._on_heartbeat()

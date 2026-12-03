@@ -88,6 +88,7 @@ def test_ci_02_ci_runs_the_ffmpeg_capability_gate_before_tests() -> None:
 
 
 def test_ci_02_ci_coverage_paths_and_threshold() -> None:
+    """T-CI-02: CI enforces the 91% gate, --cov roots, and per-module floors."""
     runs = _run_lines(_ci())
     coverage_runs = [run for run in runs if "--cov=" in run]
     assert coverage_runs, "ci.yml has no coverage step"

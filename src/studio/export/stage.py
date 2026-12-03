@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from studio.core.canonical import canonical_json
 from studio.core.cas import ContentStore
-from studio.domain.enums import Language, Scope
+from studio.domain.enums import Scope
 from studio.domain.errors import PreflightError
 from studio.domain.refs import SubjectRef
 from studio.export.blocks import ExportInputs, collect_blocks
@@ -718,16 +718,6 @@ class ExportHandler:
             "files": {},
             "warnings": [],
         }
-
-
-def export_specs() -> list[Any]:  # pragma: no cover - convenience for tests
-    from studio.pipeline.specs import production_specs
-
-    return [spec for spec in production_specs() if spec.name == EXPORT_STAGE]
-
-
-def _language_of(deliverable: Any) -> Language:  # pragma: no cover - small helper
-    return Language(deliverable.language)
 
 
 __all__ = [

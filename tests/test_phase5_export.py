@@ -89,6 +89,7 @@ async def _run_export(env, *, subject_id: str | None = None, **handler_kwargs) -
 
 
 def test_exp_01_layout_sidecar_and_idempotence(tmp_path, monkeypatch):
+    """T-EXP-01: export layout, atomic write, sidecar schema, and idempotence."""
     async def scenario() -> None:
         env = await _completed_env(tmp_path, monkeypatch, "exp-01")
         output = _export_output(env)
@@ -171,6 +172,7 @@ def test_exp_01_atomic_write_leaves_only_tmp(tmp_path, monkeypatch):
 
 
 def test_exp_02_commercial_use_block_and_override(tmp_path, monkeypatch):
+    """T-EXP-02: commercial-use block and audited override."""
     async def scenario() -> None:
         env = await _completed_env(tmp_path, monkeypatch, "exp-02")
         ctx = env.worker.engine.context_for(env.run_row.id)
@@ -217,6 +219,7 @@ def test_exp_02_commercial_use_block_and_override(tmp_path, monkeypatch):
 
 
 def test_exp_03_missing_license_blocks_final_flags_draft(tmp_path, monkeypatch):
+    """T-EXP-03: missing license blocks in final and flags in draft."""
     async def scenario() -> None:
         env = await _completed_env(tmp_path, monkeypatch, "exp-03")
         ctx = env.worker.engine.context_for(env.run_row.id)
@@ -261,6 +264,7 @@ def test_exp_04_four_channel_keys_map_to_four_presets(tmp_path, monkeypatch):
 
 
 def test_exp_05_zero_provider_calls_and_no_network(tmp_path, monkeypatch):
+    """T-EXP-05: S13 makes zero provider calls and no network access."""
     async def scenario() -> None:
         env = await _completed_env(tmp_path, monkeypatch, "exp-05")
         before = env.db.connect().execute(
@@ -286,6 +290,7 @@ def test_exp_05_zero_provider_calls_and_no_network(tmp_path, monkeypatch):
 
 
 def test_exp_06_limit_warnings_and_path_warning(tmp_path, monkeypatch):
+    """T-EXP-06: export limit warnings and path length warning."""
     async def scenario() -> None:
         env = await _completed_env(tmp_path, monkeypatch, "exp-06")
         # A very long root pushes the export path past the 240-char warning.
@@ -320,6 +325,7 @@ def test_exp_06_limit_warnings_and_path_warning(tmp_path, monkeypatch):
 
 
 def test_exp_07_rerender_creates_r2_and_preserves_r1(tmp_path, monkeypatch):
+    """T-EXP-07: re-render creates _r2 and preserves _r1."""
     async def scenario() -> None:
         env = await _completed_env(tmp_path, monkeypatch, "exp-07")
         first = _export_output(env)
@@ -355,6 +361,7 @@ def test_exp_07_rerender_creates_r2_and_preserves_r1(tmp_path, monkeypatch):
 
 
 def test_exp_08_slug_sanitation_and_windows_reserved(tmp_path):
+    """T-EXP-08: slug sanitation and Windows reserved names."""
     assert sanitize_slug("  Hello,  World!!  ") == "hello-world"
     assert sanitize_slug("a" * 100) == "a" * MAX_SLUG_CHARS
     assert sanitize_slug("---") == ""

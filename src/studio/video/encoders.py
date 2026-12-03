@@ -31,7 +31,7 @@ from studio.video.ffmpeg import FFMPEG, find_binary
 
 # Bumped when the assembled bytes would change for the same inputs. It is part
 # of the S11 cache key, exactly like the encoder profile hash.
-ASSEMBLER_VERSION = "5.0.0"
+ASSEMBLER_VERSION = "6.0.0"
 
 PROBE_FRAMES = 24
 PROBE_FPS = 24
@@ -117,12 +117,17 @@ def nvenc_profile(
     return profile
 
 
-def scrub_text(text: str) -> str:
-    """Remove URLs, keys and any long opaque token from a stderr tail."""
+def scrub_text_full(text: str) -> str:
+    """Remove URLs, keys and any long opaque token without truncating."""
     cleaned = text
     for pattern, replacement in _SCRUB_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
-    return cleaned.strip()[-500:]
+    return cleaned.strip()
+
+
+def scrub_text(text: str) -> str:
+    """Remove URLs, keys and any long opaque token from a stderr tail."""
+    return scrub_text_full(text)[-500:]
 
 
 # ---------------------------------------------------------------------------
@@ -207,14 +212,23 @@ async def probe_encoder(
     runner: ProbeRunner,
     timeout_s: float,
     frame_counter: FrameCounter | None = None,
+    trace_out: dict[str, object] | None = None,
 ) -> tuple[bool, str]:
     """Returns (ok, scrubbed_reason). Success needs exit 0, bytes and frame count."""
     out_path = work_dir / f"probe-{profile.name}-{width}x{height}.mkv"
     await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
     out_path.unlink(missing_ok=True)
-    result = await runner.run(
-        probe_args(profile, width=width, height=height, out_path=out_path), timeout_s=timeout_s
-    )
+    argv = probe_args(profile, width=width, height=height, out_path=out_path)
+    result = await runner.run(argv, timeout_s=timeout_s)
+    if trace_out is not None:
+        trace_out.update(
+            {
+                "geometry": f"{width}x{height}",
+                "argv": list(argv),
+                "returncode": int(result.returncode),
+                "stderr": scrub_text_full(result.stderr_tail),
+            }
+        )
     reason = scrub_text(result.stderr_tail) or f"exit {result.returncode}"
     if result.returncode != 0:
         return False, reason
@@ -293,6 +307,7 @@ class EncoderResolution:
     reason: str
     fallback_reason: str | None = None
     cache_hit: bool = False
+    probe_traces: tuple[dict[str, object], ...] = ()
 
     def report(self) -> dict[str, object]:
         return {
@@ -314,6 +329,7 @@ async def resolve_encoder(
     ffmpeg_version: str = "unknown",
     driver: str | None = None,
     frame_counter: FrameCounter | None = None,
+    traces_out: list[dict[str, object]] | None = None,
 ) -> EncoderResolution:
     """Decide between NVENC and x264 for the given preset geometries."""
     mode = str(settings.encode.encoder)
@@ -325,6 +341,7 @@ async def resolve_encoder(
     entries = load_probe_cache(cache_path) if cache_path is not None else {}
     cache_hit = False
     failures: list[str] = []
+    traces: list[dict[str, object]] = []
     timeout_s = float(settings.encode.probe.timeout_s)
     work_dir = (
         (cache_path.parent if cache_path is not None else Path(".")) / "probe-work"
@@ -337,7 +354,21 @@ async def resolve_encoder(
             cache_hit = True
             ok = bool(cached.get("ok"))
             reason = str(cached.get("reason", ""))
+            trace = {
+                "geometry": f"{geometry[0]}x{geometry[1]}",
+                "argv": cached.get("argv")
+                or probe_args(
+                    nvenc_profile(settings),
+                    width=geometry[0],
+                    height=geometry[1],
+                    out_path=work_dir / f"probe-nvenc-{geometry[0]}x{geometry[1]}.mkv",
+                ),
+                "returncode": cached.get("returncode", 0 if ok else 1),
+                "stderr": str(cached.get("stderr") or reason),
+            }
+            traces.append(trace)
         else:
+            trace = {}
             ok, reason = await probe_encoder(
                 nvenc_profile(settings),
                 width=geometry[0],
@@ -346,18 +377,30 @@ async def resolve_encoder(
                 runner=runner,
                 timeout_s=timeout_s,
                 frame_counter=frame_counter,
+                trace_out=trace,
             )
+            traces.append(trace)
             if cache_path is not None:
-                entries[key] = {"ok": ok, "reason": reason}
+                entries[key] = {
+                    "ok": ok,
+                    "reason": reason,
+                    "argv": trace.get("argv"),
+                    "returncode": trace.get("returncode"),
+                    "stderr": trace.get("stderr"),
+                }
                 save_probe_cache(cache_path, entries)
         if not ok:
             failures.append(f"{geometry[0]}x{geometry[1]}: {reason}")
+
+    if traces_out is not None:
+        traces_out.extend(traces)
 
     if not failures:
         return EncoderResolution(
             profile=nvenc_profile(settings),
             reason="nvenc probe passed",
             cache_hit=cache_hit,
+            probe_traces=tuple(traces),
         )
     detail = scrub_text("; ".join(failures))
     if mode == "nvenc":
@@ -369,4 +412,5 @@ async def resolve_encoder(
         reason="auto fell back to x264",
         fallback_reason=detail,
         cache_hit=cache_hit,
+        probe_traces=tuple(traces),
     )

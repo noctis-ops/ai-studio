@@ -1,0 +1,122 @@
+{
+  "bible_accept": {
+    "exit_code": 0,
+    "output": "accepted prp-1: bible is now v2 (new version)\n"
+  },
+  "bible_proposals": {
+    "exit_code": 0,
+    "output": "                            bible proposals                            \n┏━━━━━━━┳━━━━━━━━━┳━━━━━━┳━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n┃ id    ┃ episode ┃ base ┃ status  ┃ facts ┃ created                  ┃\n┡━━━━━━━╇━━━━━━━━━╇━━━━━━╇━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━┩\n│ prp-1 │ ep-1    │ 1    │ pending │ 1     │ 2026-01-01T00:00:00.000Z │\n│ prp-2 │ ep-1    │ 1    │ pending │ 1     │ 2026-01-01T00:00:00.000Z │\n└───────┴─────────┴──────┴─────────┴───────┴──────────────────────────┘\n"
+  },
+  "bible_propose_dry": {
+    "exit_code": 1,
+    "output": "bible proposal: one mock.llm call (bible_update, max_tokens=4096)\nworst-case cost: $0.0000 (a resume of the same nonce is a cache hit)\nerror: aborted (nothing spent) — re-run with --yes to proceed\n"
+  },
+  "bible_propose_yes": {
+    "exit_code": 0,
+    "output": "bible proposal: one mock.llm call (bible_update, max_tokens=4096)\nworst-case cost: $0.0000 (a resume of the same nonce is a cache hit)\nproposal <ULID_1> (6 facts, base v2) — pending operator review\n"
+  },
+  "bible_reject": {
+    "exit_code": 0,
+    "output": "rejected prp-2\n"
+  },
+  "bible_show": {
+    "exit_code": 0,
+    "output": "proposal prp-1  status=pending  base_bible_version=1  episode=ep-1\n{\"new_characters\": [], \"character_changes\": [], \"locations\": [], \"plot_events\": [{\"summary\": \"Beacon lit\", \"evidence\": [{\"scene_id\": \n\"scn-1\"}]}], \"unresolved_threads\": [], \"continuity_notes\": []}\n"
+  },
+  "budget_reset": {
+    "exit_code": 0,
+    "output": "kill switch reset for month:2026-01\n"
+  },
+  "budget_status_empty": {
+    "exit_code": 0,
+    "output": "no budget rows yet\n"
+  },
+  "budget_status_seeded": {
+    "exit_code": 0,
+    "output": "                      budget status                       \n┏━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━┓\n┃ scope ┃ scope_ref ┃ cap_usd   ┃ held_usd ┃ kill_switch ┃\n┡━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━┩\n│ month │ 2026-01   │ 50.000000 │ 1.250000 │ TRIPPED     │\n└───────┴───────────┴───────────┴──────────┴─────────────┘\n"
+  },
+  "gates_approve": {
+    "exit_code": 0,
+    "output": "gate gat-1 approved; next: studio worker --until-idle\n"
+  },
+  "gates_list": {
+    "exit_code": 0,
+    "output": "                                    pending gates                                    \n┏━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n┃ id     ┃ run_id ┃ stage         ┃ gate         ┃ round ┃ created_at               ┃\n┡━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━┩\n│ gat-1  │ run-1  │ demo_script   │ G1_SCRIPT    │ 1     │ 2026-01-01T00:00:00.000Z │\n│ gat-g2 │ run-1  │ s9_animatic   │ G2_KEYFRAMES │ 1     │ 2026-01-01T00:00:00.000Z │\n│ gat-g3 │ run-1  │ s12_render_qc │ G3_FINAL_CUT │ 1     │ 2026-01-01T00:00:00.000Z │\n└────────┴────────┴───────────────┴──────────────┴───────┴──────────────────────────┘\n"
+  },
+  "gates_reject_g2_dry": {
+    "exit_code": 1,
+    "output": "rejecting 1 shot(s): 1\nexpected keyframe cost: 0.0000 USD (first pass 0.0000 USD)\nerror: rejecting shots re-pays their keyframes; re-run with --yes\n"
+  },
+  "gates_reject_g2_yes": {
+    "exit_code": 0,
+    "output": "rejecting 1 shot(s): 1\nexpected keyframe cost: 0.0000 USD (first pass 0.0000 USD)\ngate gat-g2 marked changes_requested; next: studio worker --until-idle\n"
+  },
+  "gates_reject_g3": {
+    "exit_code": 0,
+    "output": "gate gat-g3 marked changes_requested; next: studio worker --until-idle\n"
+  },
+  "gates_show": {
+    "exit_code": 0,
+    "output": "gate gat-1 · G1_SCRIPT on demo_script · round 1 · status pending · verdict ok\n                                      S4 media estimate (USD, low / expected / high)                                       \n┏━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n┃ deliverable ┃ tts                      ┃ sheets                   ┃ keyframes                ┃ video                    ┃\n┡━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━┩\n│ del-1       │ 0.0000 / 0.0000 / 0.0000 │ 0.0000 / 0.0000 / 0.0000 │ 0.0000 / 0.0000 / 0.0000 │ 0.0000 / 0.0000 / 0.0000 │\n└─────────────┴──────────────────────────┴──────────────────────────┴──────────────────────────┴──────────────────────────┘\nspent to date: 0.0000 USD\nclip projection: first pass 0.0000 USD, with retries 0.0000 USD\n  episode  cap=10.0000 remaining=10.0000\n  month    cap=150.0000 remaining=150.0000\n"
+  },
+  "gates_show_json": {
+    "exit_code": 0,
+    "output": "{\n  \"caps\": {\n    \"episode\": {\n      \"cap_musd\": 10000000,\n      \"held_musd\": 0,\n      \"remaining_musd\": 10000000,\n      \"scope_ref\": \"ep-1\"\n    },\n    \"month\": {\n      \"cap_musd\": 150000000,\n      \"held_musd\": 0,\n      \"remaining_musd\": 150000000,\n      \"scope_ref\": \"<CURRENT_MONTH>\"\n    }\n  },\n  \"clip_projection\": {\n    \"available\": true,\n    \"first_pass_musd\": 0,\n    \"with_retries_musd\": 0\n  },\n  \"drift\": [],\n  \"episode_id\": \"ep-1\",\n  \"estimates\": [\n    {\n      \"available\": false,\n      \"buckets\": {\n        \"keyframes\": {\n          \"expected_musd\": null,\n          \"high_musd\": null,\n          \"low_musd\": null\n        },\n        \"sheets\": {\n          \"expected_musd\": null,\n          \"high_musd\": null,\n          \"low_musd\": null\n        },\n        \"tts\": {\n          \"expected_musd\": null,\n          \"high_musd\": null,\n          \"low_musd\": null\n        },\n        \"video\": {\n          \"expected_musd\": null,\n          \"high_musd\": null,\n          \"low_musd\": null\n        }\n      },\n      \"deliverable_id\": \"del-1\"\n    }\n  ],\n  \"estimates_available\": false,\n  \"gate\": \"G1_SCRIPT\",\n  \"gate_id\": \"gat-1\",\n  \"round\": 1,\n  \"run_id\": \"run-1\",\n  \"spend\": {\n    \"by_capability\": {},\n    \"by_model\": [],\n    \"total_musd\": 0\n  },\n  \"stage\": \"demo_script\",\n  \"status\": \"pending\",\n  \"timeline\": [\n    {\n      \"deliverable_id\": \"del-1\",\n      \"error\": \"narration line lin-1 has no conformed audio; run S5 (tts) first\"\n    }\n  ],\n  \"verdict\": \"ok\"\n}\n"
+  },
+  "init": {
+    "exit_code": 0,
+    "output": "initialized <STUDIO_HOME>\nmigrations applied: [1, 2, 3, 4, 5, 6, 7, 8]\n"
+  },
+  "narration_edit": {
+    "exit_code": 0,
+    "output": "line lin-1 updated; run `studio resume <run-id>` to re-voice only this line\n"
+  },
+  "narration_show": {
+    "exit_code": 0,
+    "output": "deliverable del-1  track=trk-1 language=ar\n┏━━━━━━┳━━━━━━┳━━━━━━━━┳━━━━━━━━━┳━━━━━━━┳━━━━━━━━━━━━━┓\n┃ shot ┃ line ┃ status ┃ conf_ms ┃ nonce ┃ text        ┃\n┡━━━━━━╇━━━━━━╇━━━━━━━━╇━━━━━━━━━╇━━━━━━━╇━━━━━━━━━━━━━┩\n│ 1    │ 1    │ voiced │ 2000    │ n-1   │ hello world │\n└──────┴──────┴────────┴─────────┴───────┴─────────────┘\n"
+  },
+  "publish_mark_dry": {
+    "exit_code": 1,
+    "output": "error: aborted (nothing written) — re-run with --yes to record the publication\n"
+  },
+  "publish_mark_yes": {
+    "exit_code": 0,
+    "output": "published del-1 at 2026-01-02T00:00:00.000Z -> https://example.test/v1\nepisode ep-1 is now published: paid stages are closed, free stages (a re-export) still run\n"
+  },
+  "purge_gc_dry": {
+    "exit_code": 0,
+    "output": "         purge gc (dry run)          \n┏━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━┓\n┃ class      ┃ candidates ┃ removed ┃\n┡━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━┩\n│ cas_orphan │          0 │       0 │\n│ scratch    │          0 │       0 │\n│ export_tmp │          0 │       0 │\n└────────────┴────────────┴─────────┘\ndry run: nothing deleted — re-run with --yes to delete\n"
+  },
+  "purge_plan": {
+    "exit_code": 0,
+    "output": "   purge plan — episode ep-1    \n┏━━━━━━━┳━━━━━━━┳━━━━━━━┳━━━━━━┓\n┃ class ┃ count ┃ bytes ┃ rule ┃\n┡━━━━━━━╇━━━━━━━╇━━━━━━━╇━━━━━━┩\n│ total │     0 │     0 │      │\n└───────┴───────┴───────┴──────┘\nprotected: 1 asset(s) (retention:permanent=1)\n"
+  },
+  "purge_run_dry": {
+    "exit_code": 0,
+    "output": "   purge plan — episode ep-1    \n┏━━━━━━━┳━━━━━━━┳━━━━━━━┳━━━━━━┓\n┃ class ┃ count ┃ bytes ┃ rule ┃\n┡━━━━━━━╇━━━━━━━╇━━━━━━━╇━━━━━━┩\n│ total │     0 │     0 │      │\n└───────┴───────┴───────┴──────┘\ndry run: 0 file(s), 0 bytes would be deleted — re-run with --yes to delete\n"
+  },
+  "render_rebuild": {
+    "exit_code": 0,
+    "output": "staled 2 stage run(s) for del-1; next: studio worker --until-idle (free)\n"
+  },
+  "resume_cmd": {
+    "exit_code": 0,
+    "output": "run run-halt resumed; next: studio worker --until-idle\n"
+  },
+  "run_demo": {
+    "exit_code": 0,
+    "output": "run id:    <ULID_1>\nepisode:   <ULID_2>\nprofile:   sandbox\ntracks:    <ULID_3>\ndeliverables: 1\nnext: studio worker --until-idle\n"
+  },
+  "shot_list": {
+    "exit_code": 0,
+    "output": "                                                shots — run run-1                                                \n┏━━━━━━┳━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n┃ shot ┃ aspect ┃ kind     ┃ attempt ┃ qc      ┃ sanitize ┃ cost_usd ┃ qc_warns ┃ prompt                        ┃\n┡━━━━━━╇━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┩\n│ 1    │ 9:16   │ keyframe │ 1       │ pass    │ 0        │ 0.0200   │ 0        │ lighthouse beam over dark sea │\n│ 1    │ 9:16   │ keyframe │ 2       │ pending │ 0        │ 0.0000   │ 0        │ lighthouse beam over dark sea │\n└──────┴────────┴──────────┴─────────┴─────────┴──────────┴──────────┴──────────┴───────────────────────────────┘\n"
+  },
+  "shot_regenerate_dry": {
+    "exit_code": 1,
+    "output": "model: mock.image (mock)\nworst-case reserve for one keyframe: $0.0000\nerror: aborted (nothing spent) — re-run with --yes to proceed\n"
+  },
+  "shot_regenerate_yes": {
+    "exit_code": 0,
+    "output": "model: mock.image (mock)\nworst-case reserve for one keyframe: $0.0000\nshot sht-1 keyframe regenerate: attempt 3 created (1 stage run(s) staled)\nrun `studio worker --until-idle` to regenerate\n"
+  }
+}

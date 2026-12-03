@@ -95,6 +95,7 @@ def _first_deliverable(env):
 
 
 def test_pur_01_plan_is_free_and_never_lists_protected(tmp_path, monkeypatch):
+    """T-PUR-01: purge plan is free and never lists protected classes."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-01")
         deliverable = _first_deliverable(env)
@@ -132,6 +133,7 @@ def test_pur_01_plan_is_free_and_never_lists_protected(tmp_path, monkeypatch):
 
 
 def test_pur_02_retention_windows_keep_fresh_clips(tmp_path, monkeypatch):
+    """T-PUR-02: retention windows keep fresh clips and list expired ones."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-02")
         episode_id = env.run_row.episode_id or ""
@@ -176,6 +178,7 @@ def test_pur_02_retention_windows_keep_fresh_clips(tmp_path, monkeypatch):
 
 
 def test_pur_03_cache_hit_on_purged_asset_fails_closed(tmp_path, monkeypatch):
+    """T-PUR-03: cache hit on a purged asset fails closed with zero provider calls."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-03")
         ctx = env.worker.engine.context_for(env.run_row.id)
@@ -208,7 +211,7 @@ def test_pur_03_cache_hit_on_purged_asset_fails_closed(tmp_path, monkeypatch):
             (json.dumps([victim.sha256]),),
         )
         env.db.connect().commit()
-        with pytest.raises(AssetPurged, match="refusing to re-pay"):
+        with pytest.raises(AssetPurged, match="refusing to re-pay") as purged_exc:
             await ctx.gateway.llm(model_key, request, call)
         assert (
             env.db.connect().execute("SELECT count(*) AS n FROM provider_calls").fetchone()["n"]
@@ -220,7 +223,18 @@ def test_pur_03_cache_hit_on_purged_asset_fails_closed(tmp_path, monkeypatch):
         assert audit is not None
         assert victim.sha256 in json.loads(audit["payload_json"])["purged"]
 
-        # A deliberate override is allowed and audited.
+        # A deliberate one-shot authorization in operator_actions is allowed and audited.
+        from studio.services.retention import authorize_repay
+
+        authorize_repay(
+            env.db,
+            env.clock,
+            env.ids,
+            cache_key=purged_exc.value.cache_key,
+            sha=purged_exc.value.sha,
+            kind=purged_exc.value.kind,
+            estimated_repay_musd=purged_exc.value.estimated_repay_musd,
+        )
         allowed = await ctx.gateway.llm(
             model_key,
             request,
@@ -229,7 +243,6 @@ def test_pur_03_cache_hit_on_purged_asset_fails_closed(tmp_path, monkeypatch):
                 stage_run_id=None,
                 nonce="purge",
                 purpose="probe",
-                allow_repay_purged=True,
             ),
         )
         assert allowed is not None
@@ -246,6 +259,7 @@ def test_pur_03_cache_hit_on_purged_asset_fails_closed(tmp_path, monkeypatch):
 
 
 def test_pur_04_purge_refuses_unpublished(tmp_path, monkeypatch):
+    """T-PUR-04: purge run refuses an unpublished episode."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-04")
         episode_id = env.run_row.episode_id or ""
@@ -272,6 +286,7 @@ def test_pur_04_purge_refuses_unpublished(tmp_path, monkeypatch):
 
 
 def test_pur_05_shared_asset_kept_and_locked_file_reported(tmp_path, monkeypatch):
+    """T-PUR-05: shared CAS asset is kept for another unpublished episode and locked file reported."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-05")
         episode_id = env.run_row.episode_id or ""
@@ -352,6 +367,7 @@ def test_pur_05_shared_asset_kept_and_locked_file_reported(tmp_path, monkeypatch
 
 
 def test_pur_06_idempotent_and_resumable(tmp_path, monkeypatch):
+    """T-PUR-06: purge run is idempotent and crash-resumable with audit rows."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-06")
         episode_id = env.run_row.episode_id or ""
@@ -462,6 +478,7 @@ def test_pur_06b_unlink_retries_then_gives_up(tmp_path, monkeypatch):
 
 
 def test_pur_07_publish_closes_paid_and_keeps_free(tmp_path, monkeypatch):
+    """T-PUR-07: published episode refuses paid stages (EpisodeClosed) while free stages still run."""
     async def scenario() -> None:
         env = await _run_and_export(tmp_path, monkeypatch, "pur-07")
         deliverable = _first_deliverable(env)
@@ -469,6 +486,8 @@ def test_pur_07_publish_closes_paid_and_keeps_free(tmp_path, monkeypatch):
         result = mark_published(
             env.repos, deliverable_id=deliverable.id, url="https://example.test/v/1",
             clock=env.clock,
+            allow_non_final=True,
+            reason="phase5 draft export fixture",
         )
         assert result["episode_published"] is True
         episode = env.repos.content.get_episode(env.run_row.episode_id)
@@ -560,6 +579,9 @@ def test_parse_published_at_formats():
 
 
 def test_gc_plan_and_run(tmp_path, monkeypatch):
+    import os
+    import time
+
     async def scenario() -> None:
         env = await _env(tmp_path, monkeypatch, "gc")
         settings = env.config.settings
@@ -570,6 +592,9 @@ def test_gc_plan_and_run(tmp_path, monkeypatch):
         scratch = Path(settings.paths.home) / "data" / "tmp" / "segment_0001.tmp"
         scratch.parent.mkdir(parents=True, exist_ok=True)
         scratch.write_bytes(b"scratch")
+        old_ts = time.time() - 7200
+        os.utime(orphan, (old_ts, old_ts))
+        os.utime(scratch, (old_ts, old_ts))
         tmp_export = Path(settings.paths.home) / settings.export.draft_root / "c" / ".tmp-x-1234abcd"
         tmp_export.mkdir(parents=True, exist_ok=True)
 
@@ -649,7 +674,18 @@ def test_purge_cli_surface(tmp_path, monkeypatch):
     refused = runner.invoke(app, ["publish", "mark", deliverable.id, "--url", "https://e.test/1"])
     assert refused.exit_code != 0
     marked = runner.invoke(
-        app, ["publish", "mark", deliverable.id, "--url", "https://e.test/1", "--yes"]
+        app,
+        [
+            "publish",
+            "mark",
+            deliverable.id,
+            "--url",
+            "https://e.test/1",
+            "--allow-non-final",
+            "--reason",
+            "phase5 draft cli fixture",
+            "--yes",
+        ],
     )
     assert marked.exit_code == 0, marked.output
     assert "published" in marked.output
@@ -664,13 +700,10 @@ def test_purge_cli_surface(tmp_path, monkeypatch):
     assert "dry run" in dry.output
 
     real = runner.invoke(
-        app, ["purge", "run", "--episode", episode_id, "--yes", "--allow-repay-purged"]
+        app, ["purge", "run", "--episode", episode_id, "--yes"]
     )
     assert real.exit_code == 0, real.output
     assert "deleted" in real.output
-    assert env.db.connect().execute(
-        "SELECT 1 FROM audit_events WHERE event = 's15_purge_allow_repay'"
-    ).fetchone() is not None
 
     gc_dry = runner.invoke(app, ["purge", "gc"])
     assert gc_dry.exit_code == 0 and "dry run" in gc_dry.output

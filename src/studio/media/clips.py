@@ -213,11 +213,21 @@ class ClipGenHandler:
                     purge_after=purge_after,
                     move=False,
                 )
-            except Exception as exc:  # pragma: no cover - defensive
+            except Exception as exc:
                 logger.warning("could not upgrade raw clip retention: %s", exc)
+                ctx.repos.audit.append(
+                    actor="s10_clips",
+                    entity=f"shot:{shot.id}",
+                    event="retention_upgrade_warning",
+                    payload={
+                        "level": "WARN",
+                        "shot_id": shot.id,
+                        "error": str(exc)[:300],
+                    },
+                )
             if raw_ref is not None:
                 raw_sha = raw_ref.sha256
-            else:  # pragma: no cover - defensive
+            else:
                 raw_sha = await asyncio.to_thread(
                     lambda: hashlib.sha256(path.read_bytes()).hexdigest()
                 )

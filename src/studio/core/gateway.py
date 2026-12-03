@@ -80,6 +80,7 @@ from studio.providers.base import (
     redact,
 )
 from studio.providers.factory import build_provider
+from studio.retention.repay import consume_repay_authorization
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +111,6 @@ class CallContext:
     # gate_exempt instead. Defaults preserve every Phase 1-3 caller.
     gate_cleared: bool = True
     gate_exempt: str | None = None
-    # §M never-pay-twice: a cache hit whose asset was purged fails closed. Only
-    # an explicit, audited CLI action may set this and re-pay.
-    allow_repay_purged: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +202,11 @@ class ProviderGateway:
     ) -> GatewayResult:
         entry = self._entry(model_key, _EXPECTED_CAPABILITY[kind])
         cache_key = self._cache_key(kind, model_key, entry, req, ctx)
+        est = estimate_cost_musd(
+            entry,
+            req,
+            tokens_per_char_worst_case=self.settings.pricing.llm_tokens_per_char_worst_case,
+        )
 
         # -- step 1: cache hit? -------------------------------------------
         cached = await asyncio.to_thread(self._providers_repo.cache_get, cache_key)
@@ -213,7 +216,13 @@ class ProviderGateway:
                 return hit
             purged = await asyncio.to_thread(self._purged_cache_assets, cached)
             if purged:
-                if not ctx.allow_repay_purged:
+                consumed_id = await asyncio.to_thread(
+                    consume_repay_authorization, self.db, self.clock, cache_key
+                )
+                run_id, stage_name, subject_id = await asyncio.to_thread(
+                    self._stage_subject, ctx.stage_run_id, ctx.purpose
+                )
+                if consumed_id is None:
                     await asyncio.to_thread(
                         self.ledger.audit.append,
                         actor="gateway",
@@ -225,12 +234,24 @@ class ProviderGateway:
                             "purpose": ctx.purpose,
                             "cache_key": cache_key,
                             "purged": purged,
+                            "sha": purged[0],
+                            "stage": stage_name,
+                            "subject": subject_id,
+                            "stage_run_id": ctx.stage_run_id,
+                            "run_id": run_id,
+                            "estimated_repay_musd": est,
                         },
                     )
                     raise AssetPurged(
                         f"cache hit for {ctx.purpose!r} points at purged asset(s) "
                         f"{', '.join(purged[:3])}; refusing to re-pay implicitly "
-                        "(pass --allow-repay-purged on an explicit action to override)"
+                        "(authorize repay via `studio resume --allow-repay-purged`)",
+                        sha=purged[0],
+                        kind=kind,
+                        stage=stage_name,
+                        subject=subject_id,
+                        cache_key=cache_key,
+                        estimated_repay_musd=est,
                     )
                 await asyncio.to_thread(
                     self.ledger.audit.append,
@@ -243,6 +264,10 @@ class ProviderGateway:
                         "purpose": ctx.purpose,
                         "cache_key": cache_key,
                         "purged": purged,
+                        "sha": purged[0],
+                        "stage": stage_name,
+                        "subject": subject_id,
+                        "operator_action_id": consumed_id,
                     },
                 )
 
@@ -272,11 +297,6 @@ class ProviderGateway:
                 )
 
         # -- step 2: adopt in-flight work ----------------------------------
-        est = estimate_cost_musd(
-            entry,
-            req,
-            tokens_per_char_worst_case=self.settings.pricing.llm_tokens_per_char_worst_case,
-        )
         inflight = await asyncio.to_thread(self._providers_repo.find_inflight, cache_key)
         submitted = next(
             (c for c in inflight if c.status == "submitted" and c.remote_request_id), None
@@ -783,6 +803,19 @@ class ProviderGateway:
             "duration_s": req.duration_s,
             "seed": req.seed,
         }
+
+    def _stage_subject(
+        self, stage_run_id: str | None, fallback: str
+    ) -> tuple[str | None, str, str]:
+        if not stage_run_id:
+            return None, "", fallback
+        row = self.db.connect().execute(
+            "SELECT run_id, stage, subject_id FROM stage_runs WHERE id = ?",
+            (stage_run_id,),
+        ).fetchone()
+        if row is None:
+            return None, "", fallback
+        return str(row["run_id"]), str(row["stage"]), str(row["subject_id"])
 
     def _purged_cache_assets(self, cached: Any) -> list[str]:
         """Cache-entry assets that are marked purged (the fail-closed trigger)."""

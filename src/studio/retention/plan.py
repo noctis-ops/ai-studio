@@ -21,11 +21,15 @@ protected — a shared file that another unpublished episode needs stays.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from studio.core.locks import is_lock_held, worker_lock_paths
 from studio.db.connection import Database
+from studio.domain.errors import GcRefused
 from studio.domain.models import AssetRow
 
 from .protect import ProtectionIndex, build_protection_index, scan_json_shas
@@ -253,18 +257,41 @@ def build_plan(
     return plan
 
 
-def gc_plan(db: Database, *, settings: Any, clock: Any) -> dict[str, list[str]]:
-    """Orphans a `purge gc` may remove: unreferenced CAS files, scratch, `.tmp-*`.
+def assert_gc_safe(db: Database, settings: Any) -> None:
+    """Fail closed with ``GcRefused`` if a worker, run, or job is active (§H6.1)."""
+    home = Path(settings.paths.home)
+    lock_path, _ = worker_lock_paths(home)
+    if is_lock_held(lock_path):
+        raise GcRefused("GC refused: worker lock is held (stop the worker first)")
+    conn = db.connect()
+    if conn.execute("SELECT 1 FROM pipeline_runs WHERE status = 'running' LIMIT 1").fetchone():
+        raise GcRefused("GC refused: a pipeline run is currently running")
+    if conn.execute(
+        "SELECT 1 FROM jobs WHERE status = 'running' "
+        "OR (worker_id IS NOT NULL AND status NOT IN ('succeeded', 'failed')) LIMIT 1"
+    ).fetchone():
+        raise GcRefused("GC refused: a worker job is currently claimed or running")
 
-    Never deletes anything; returns the candidate paths grouped by reason.
-    """
-    from pathlib import Path
 
-    cas_root = Path(settings.paths.cas)
-    tmp_root = Path(settings.paths.home) / "data" / "tmp"
-    export_root = Path(settings.paths.home) / settings.export.root
-    draft_root = Path(settings.paths.home) / settings.export.draft_root
+def _gc_grace_seconds(settings: Any) -> float:
+    return float(getattr(settings.retention, "gc_grace_minutes", 60)) * 60.0
 
+
+def _now_ts(clock: Any) -> float:
+    return max(time.time(), float(clock.now().timestamp()))
+
+
+def _is_older_than_grace(path: Path, *, now_ts: float, grace_s: float) -> bool:
+    if grace_s <= 0:
+        return True
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return False
+    return (now_ts - mtime) >= grace_s
+
+
+def _gc_state(db: Database) -> tuple[set[str], set[str], set[str], set[str]]:
     conn = db.connect()
     known = {
         str(row["sha256"]) for row in conn.execute("SELECT sha256 FROM assets").fetchall()
@@ -272,21 +299,119 @@ def gc_plan(db: Database, *, settings: Any, clock: Any) -> dict[str, list[str]]:
     known_paths = {
         str(row["rel_path"]) for row in conn.execute("SELECT rel_path FROM assets").fetchall()
     }
+    referenced: set[str] = set()
+    for row in conn.execute(
+        "SELECT output_json FROM stage_runs WHERE output_json IS NOT NULL"
+    ).fetchall():
+        referenced.update(scan_json_shas(row["output_json"]))
+    for row in conn.execute("SELECT assets_json, inline_json FROM cache_entries").fetchall():
+        referenced.update(scan_json_shas(row["assets_json"]))
+        if row["inline_json"] is not None:
+            referenced.update(scan_json_shas(row["inline_json"]))
 
+    inflight_ids: set[str] = set()
+    ep_ids: list[str] = []
+    for row in conn.execute(
+        "SELECT id, episode_id FROM pipeline_runs "
+        "WHERE status IN ('pending', 'running', 'awaiting_approval', 'halted_budget')"
+    ).fetchall():
+        inflight_ids.add(str(row["id"]))
+        if row["episode_id"]:
+            ep_id = str(row["episode_id"])
+            inflight_ids.add(ep_id)
+            ep_ids.append(ep_id)
+    if ep_ids:
+        placeholders = ",".join("?" for _ in ep_ids)
+        for row in conn.execute(
+            f"SELECT d.id FROM deliverables d JOIN tracks t ON t.id = d.track_id "  # noqa: S608
+            f"WHERE t.episode_id IN ({placeholders})",
+            tuple(ep_ids),
+        ).fetchall():
+            inflight_ids.add(str(row["id"]))
+    return known, known_paths, referenced, inflight_ids
+
+
+def _under_inflight_dir(path: Path, tmp_root: Path, inflight_ids: set[str]) -> bool:
+    if not inflight_ids:
+        return False
+    try:
+        parts = path.relative_to(tmp_root).parts
+    except ValueError:
+        return False
+    for part in parts:
+        for iid in inflight_ids:
+            if part == iid or part.startswith(
+                (f"s11_{iid}", f"s9_{iid}", f"render-{iid}", f"{iid}_", f"{iid}-")
+            ):
+                return True
+    return False
+
+
+def is_cas_orphan_deletable(
+    path: Path,
+    db: Database,
+    *,
+    settings: Any,
+    clock: Any,
+    state: tuple[set[str], set[str], set[str], set[str]] | None = None,
+) -> bool:
+    if not path.is_file():
+        return False
+    cas_root = Path(settings.paths.cas)
+    known, known_paths, referenced, _inflight = state or _gc_state(db)
+    try:
+        rel = path.relative_to(cas_root).as_posix()
+    except ValueError:
+        return False
+    stem = path.name.split(".")[0]
+    if rel in known_paths or path.stem in known or stem in known:
+        return False
+    if path.stem in referenced or stem in referenced:
+        return False
+    return _is_older_than_grace(
+        path, now_ts=_now_ts(clock), grace_s=_gc_grace_seconds(settings)
+    )
+
+
+def is_scratch_deletable(
+    path: Path,
+    db: Database,
+    *,
+    settings: Any,
+    clock: Any,
+    state: tuple[set[str], set[str], set[str], set[str]] | None = None,
+) -> bool:
+    if not path.is_file():
+        return False
+    tmp_root = Path(settings.paths.home) / "data" / "tmp"
+    _known, _known_paths, _referenced, inflight_ids = state or _gc_state(db)
+    if _under_inflight_dir(path, tmp_root, inflight_ids):
+        return False
+    return _is_older_than_grace(
+        path, now_ts=_now_ts(clock), grace_s=_gc_grace_seconds(settings)
+    )
+
+
+def gc_plan(db: Database, *, settings: Any, clock: Any) -> dict[str, list[str]]:
+    """Orphans a `purge gc` may remove: unreferenced CAS files, scratch, `.tmp-*`.
+
+    Never deletes anything; refuses with ``GcRefused`` if active work exists.
+    """
+    assert_gc_safe(db, settings)
+    cas_root = Path(settings.paths.cas)
+    tmp_root = Path(settings.paths.home) / "data" / "tmp"
+    export_root = Path(settings.paths.home) / settings.export.root
+    draft_root = Path(settings.paths.home) / settings.export.draft_root
+
+    state = _gc_state(db)
     out: dict[str, list[str]] = {"cas_orphan": [], "scratch": [], "export_tmp": []}
     if cas_root.is_dir():
         for path in sorted(cas_root.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(cas_root).as_posix()
-            if rel in known_paths:
-                continue
-            if path.stem in known or path.name.split(".")[0] in known:
-                continue
-            out["cas_orphan"].append(str(path))
+            if is_cas_orphan_deletable(path, db, settings=settings, clock=clock, state=state):
+                out["cas_orphan"].append(str(path))
     if tmp_root.is_dir():
         for path in sorted(tmp_root.rglob("*")):
-            if path.is_file():
+            if is_scratch_deletable(path, db, settings=settings, clock=clock, state=state):
                 out["scratch"].append(str(path))
     for root in {export_root.parent, draft_root.parent}:
         if not root.is_dir():

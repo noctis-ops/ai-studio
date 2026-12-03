@@ -110,7 +110,8 @@ encode:
   x264: {crf: 18, preset: medium}
   probe: {timeout_s: 30, cache_file: data/cache/encoder_probe.json}
 assemble:
-  segment_container: mkv          # mkv | ts. Segments are joined with the concat demuxer.
+  segment_container: mp4          # mp4 | mkv | ts. MP4 with pinned 90 kHz timescale divides 24 fps exactly.
+  video_track_timescale: 90000    # pinned timebase for MP4 segments, concat, and final mux
   max_inputs_per_graph: 24        # a 20-minute episode is ~240 clips: never one giant graph
   geometry_tolerance_pct: 2.0     # ⚠ aspect mismatch beyond this fails closed
   min_free_disk_factor: 2.5       # ⚠ free disk must be >= factor x (clips + master)
@@ -126,6 +127,14 @@ qc:
     duration_tolerance_frames: 1
     true_peak_warn_db: -1.0       # ⚠ measured on the muxed AAC, not copied from the master
     true_peak_fail_db: -0.3       # ⚠
+    pts_jitter_ms: 0.5            # observed 90 kHz MP4 jitter ~0.0007 ms + 0.5 ms margin
 export: {root: exports, draft_root: exports/_draft, thumbnails: 3}
 bible: {proposals: {model_role: creative, max_facts: 40}}
-retention: {keep_raw_clips_days: 30, keep_narration_audio_days: 30, rejected_attempt_days: 7}
+retention: {keep_raw_clips_days: 30, keep_narration_audio_days: 30, rejected_attempt_days: 7, gc_grace_minutes: 60}
+ui:
+  host: 127.0.0.1
+  port: 8501
+  refresh_s: 3
+  inline_video_max_mb: 250
+  table_page_size: 50
+  typed_confirm_above_usd: 5.00

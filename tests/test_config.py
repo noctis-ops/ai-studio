@@ -212,11 +212,22 @@ _ALLOWED_PREFIXES = ("config/", "language/")
 _ALLOWED_FILES = {"domain/enums.py"}
 
 
-# Phase 4/5 packages: the lint must keep covering them (T-LANG-01).
-_PHASE4_PACKAGES = ("media", "qc", "video", "assemble", "export", "retention", "bible")
+# Phase 4/5/6 packages: the lint must keep covering them (T-LANG-01).
+_PHASE4_PACKAGES = (
+    "media",
+    "qc",
+    "video",
+    "assemble",
+    "export",
+    "retention",
+    "bible",
+    "services",
+    "ui",
+)
 
 
 def test_no_hardcoded_language_codes_outside_allowlist():
+    """T-LANG-01: forbid literal language codes outside config/ and language/."""
     root = REPO_ROOT / "src" / "studio"
     offenders: list[tuple[str, int, str]] = []
     scanned: list[str] = []

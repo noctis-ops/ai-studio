@@ -92,13 +92,13 @@ def _run_episode_statuses(db: Database) -> dict[str, str]:
 
 
 def _open_runs(db: Database) -> set[str]:
-    """Run ids that are not finished: nothing they touched is garbage yet."""
-    rows = _columns(db, "SELECT id, status FROM pipeline_runs")
-    return {
-        str(row["id"])
-        for row in rows
-        if str(row["status"]) not in ("completed", "failed", "halted")
-    }
+    """Run ids that are in-flight: nothing they touched is garbage yet."""
+    rows = _columns(
+        db,
+        "SELECT id FROM pipeline_runs "
+        "WHERE status IN ('pending', 'running', 'awaiting_approval', 'halted_budget')",
+    )
+    return {str(row["id"]) for row in rows}
 
 
 def _approved_gate_stages(db: Database) -> dict[str, str]:

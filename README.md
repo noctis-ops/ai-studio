@@ -1,16 +1,14 @@
-# AI Studio — Phase 5 (render, export, bible, retention)
+# AI Studio — Phase 6 (services + operator UI)
 
-A local, single-operator pipeline that will orchestrate paid generative-AI APIs to
-produce cinematic animated videos. **Phase 5 completes the tail of the DAG: the
-S9 animatic (gate G2), the S11 assembly, the S12 render QC (gate G3), the S13
-free export (MP4 + sidecar + thumbnail candidates), the S14 series-bible
-proposals and the S15 publish marker / retention purge.** The paid media path
-(Phase 4: raw httpx fal.ai adapter, s4p/s10p preflights, S8a/S8/S10, visual QC,
-deterministic conform, gates G0/G2) is unchanged and still mock-only in tests.
-The demo pipeline runs on mock providers, and that is what the test suite
-exercises. Nothing here spends real money until the fal endpoints, prices and
-licences in `configs/model_registry.yaml` are confirmed by an operator
-(`studio doctor` lists every unconfirmed entry).
+A local, single-operator pipeline that orchestrates paid generative-AI APIs to
+produce cinematic animated videos. **Phase 6 extracts a typed, provider-free
+service layer (`src/studio/services/`) used by both the Typer CLI and a local
+Streamlit Executive Producer dashboard (`studio ui`), adds single-worker lock
+protection, hardens GC/retention/export/PTS timing (`segment_timebase` /
+`pts_regular`), and raises CI to a 91% coverage gate plus per-module floors and
+a mandatory test-ID guard.** Nothing here spends real money until the model
+IDs, prices, and licences in `configs/model_registry.yaml` are confirmed by an
+operator (`studio doctor` lists every unconfirmed entry).
 
 Priorities, in order:
 
@@ -23,30 +21,36 @@ Priorities, in order:
 
 ```
 configs/            Default configuration (settings.yaml, model_registry.yaml,
-                    channel_profiles.yaml, vocab.yaml)
+                    channel_profiles.yaml, vocab.yaml, export_presets.yaml)
 src/studio/
-  cli.py            Typer CLI: init, doctor, run, worker, resume, db, gates, budget,
-                    voice, audio, shot, media, export, render, bible, publish, purge
+  cli.py            Typer CLI delegating to studio.services.* (init, doctor, run,
+                    worker, ui, resume, db, gates, budget, voice, audio, shot,
+                    media, export, render, bible, publish, purge)
+  services/         Provider-free typed service boundary (dto, errors, actions,
+                    gates, runs, shots, narration, budget, export, bible,
+                    retention, media, system, redact)
+  ui/               Local Streamlit Executive Producer workbench (launcher,
+                    app shell, theme/RTL helpers, confirmation dialogs, pages/)
   config/           Loader with ${STUDIO_HOME} interpolation and validation
   core/             Gateway, budget ledger, CAS, canonical JSON/cache keys,
-                    pricing, retry, rate limiter, ids, clock, fault injection
+                    pricing, retry, rate limiter, locks, ids, clock, fault injection
   db/               SQLite connection (WAL, FK on, busy_timeout=5000), migrations, repos
   demo/             Demo seed + demo stages (LLM → TTS → keyframes → clips → S9–S13)
   domain/           Money (integer micro-USD), enums, errors, refs (SubjectRef lineage)
   pipeline/         DAG, engine (invalidation/gates/budget halt), worker, recovery,
-                    stages_audio (S5a preflight, S5 TTS, S6 timing, S7 plan, S7b mix)
+                    stages_audio, stages_render, qc_render
   assemble/         S11: segment plan, concat copy-join or re-encode, audio mux
   video/            ffmpeg/ffprobe wrappers, geometry, encoders, animatic + QC probes
   export/           S13: sidecar, thumbnail candidates, slug/limits, preset matrix
   bible/            S14: schema/evidence validation, proposal propose/accept/reject
-  retention/        S15: publish marker, protection index, purge plan/run, GC
+  retention/        S15: publish marker, protection index, purge plan/run, GC, repay
   audio/            Audio engine: analysis, library, timeline, conform, stem, selector,
                     envelope, ducking, mixer, mastering (stdlib + ffmpeg only)
   qc/               Persisted audio QC (qc_results)
   providers/        Base provider contracts + mocks (LLM, TTS, image, video),
-                    providers/tts/elevenlabs.py (raw httpx, injectable transport)
-tests/              §I test suite (offline, mock providers, FakeClock)
-configs/            Defaults you are expected to edit for real budgets/providers
+                    ElevenLabs, Anthropic, OpenAI, fal.ai adapters
+docs/               Operator runbook (`docs/RUNBOOK.md`)
+tests/              Offline test suite (mock providers, AppTest UI tests, FakeClock)
 ```
 
 ## Setup
@@ -55,7 +59,7 @@ configs/            Defaults you are expected to edit for real budgets/providers
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e .[dev]
+.venv/bin/pip install -e ".[dev,providers,ui]"
 sudo apt-get install -y ffmpeg   # macOS: brew install ffmpeg
 .venv/bin/studio --help
 ```
@@ -65,7 +69,7 @@ sudo apt-get install -y ffmpeg   # macOS: brew install ffmpeg
 ```powershell
 py -3.11 -m venv .venv
 .venv\Scripts\activate
-python -m pip install -e .[dev]
+python -m pip install -e ".[dev,providers,ui]"
 choco install ffmpeg             # or download from ffmpeg.org and add to PATH
 studio --help
 ```
@@ -157,15 +161,50 @@ counts are identical to the Arabic-only run — see T-ENG-08):
 
 ```bash
 python -m pytest tests/ -q                 # full suite (offline; mocks only)
+python -m pytest tests/ -q -m "not slow"   # default CI suite
 python -m pytest tests/ -q -m ffmpeg       # only tests that need ffmpeg/ffprobe
-python -m pytest tests/ -q --cov=studio.core --cov=studio.db --cov=studio.pipeline --cov-report=term-missing
 ruff check src tests
 mypy
+python scripts/check_test_ids.py
+python scripts/check_ffmpeg.py
 ```
 
-Coverage gate: **≥ 90% line coverage** on `studio.core`, `studio.db`,
-`studio.pipeline`, `studio.audio` and `studio.providers.tts` (currently 92.97%
-total; CI enforces `--cov-fail-under=90` and runs `pytest -m "not slow"`).
+Coverage gate: **≥ 91% line coverage** across `studio.core`, `studio.db`,
+`studio.pipeline`, `studio.audio`, `studio.providers.*`, `studio.media`,
+`studio.assemble`, `studio.export`, `studio.retention`, `studio.bible`,
+`studio.services`, and `studio.ui` (currently **91.34%** total; CI enforces
+`--cov-fail-under=91`, `scripts/check_coverage_floors.py`, and
+`scripts/check_test_ids.py`).
+
+## Operator UI (`studio ui`, Phase 6)
+
+Install the optional UI dependency (`pip install -e ".[ui]"` or `".[dev,providers,ui]"`),
+initialize the database (`studio init` / `studio db migrate`), and launch the local
+Executive Producer workbench:
+
+```bash
+export STUDIO_HOME="$PWD"
+.venv/bin/studio ui                          # loopback 127.0.0.1:8501 + managed worker
+.venv/bin/studio ui --no-worker              # UI only; run `studio worker` separately
+```
+
+Windows PowerShell:
+
+```powershell
+$env:STUDIO_HOME = (Get-Location).Path
+studio ui
+# or split processes:
+studio worker
+studio ui --no-worker
+```
+
+Key design & safety rules:
+* **Loopback-only by default**: `studio ui` refuses non-loopback `--host` values unless `--unauthenticated-ok-i-know` is passed explicitly. Usage stats and XSRF/telemetry remain disabled/locked cleanly.
+* **Single-worker lock (`core/locks.py`)**: only one `studio worker` runs per `STUDIO_HOME` at a time; a second instance exits with code `3`. The launcher cleans up its managed worker on exit.
+* **Migration guard**: `studio ui` refuses to start if database migrations are behind (`studio db migrate`).
+* **Read-only config**: YAML configuration (`configs/*.yaml`) is inspected on **System** but edited manually on disk. Paid/calibration tools (`tts audition`, `media audition|smoke`, `audio calibrate`, `library scan`, `voice set`) remain CLI-only.
+* **Arabic RTL & safe previews**: UI copy is English; Arabic script and narration previews render in `dir="rtl"` containers with HTML escaping and constant CSS.
+* **See `docs/RUNBOOK.md`** for the weekly operator workflow and the error → remediation table.
 
 ## Audio engine
 
@@ -409,23 +448,23 @@ spend without `--yes`.
 
 ## CI
 
-GitHub Actions (`.github/workflows/ci.yml`) runs ruff, mypy, an ffmpeg
-capability check (`scripts/check_ffmpeg.py`: ffmpeg ≥ 5.0 and the full filter
+GitHub Actions (`.github/workflows/ci.yml`) runs ruff, mypy, `scripts/check_test_ids.py`,
+an ffmpeg capability check (`scripts/check_ffmpeg.py`: ffmpeg ≥ 5.0 and the full filter
 list incl. `loudnorm ebur128 astats sidechaincompress`), and the test suite
 with the 91% coverage gate plus `scripts/check_coverage_floors.py` (per-module
 floors from `coverage_floors.json`) on **Ubuntu and Windows**, Python 3.11 and 3.12,
-via `pytest -m "not slow"`. ffmpeg comes from
+via `pytest -m "not slow"`. Both jobs install `.[dev,providers,ui]`. ffmpeg comes from
 `FedericoCarboni/setup-ffmpeg` (pinned) on both OSes; ffmpeg-marked tests
 auto-skip if the binaries are unavailable.
 
 ## License / status
 
-Phase 4 complete on this branch: text pipeline (Phase 2) + ElevenLabs TTS
+Phase 6 complete on this branch: text pipeline (Phase 2) + ElevenLabs TTS
 adapter + local audio engine (S5a–S7b, Phase 3) + fal.ai media pipeline
-(S8a/S8/S10, visual QC, G0/G2) with placeholders for the real fal endpoints.
-The demo path runs on mock providers; real-provider calls are opt-in via
-environment flags and a confirmed registry. ElevenLabs
-model IDs and pricing are placeholders marked unverified. See
-`PHASE3_REPORT.md` for test results, coverage, deviations, decisions and
-known limitations (and `PHASE1_REPORT.md`, `PHASE2_REPORT.md` for earlier
-phases).
+(S8a/S8/S10, visual QC, G0/G2, Phase 4) + S9 animatic, S11 assembly, S12 render QC
+(incl. `pts_regular`), S13 export, S14 bible proposals, S15 retention/publish/purge
+(Phase 5) + typed `services/` boundary and Streamlit operator workbench `studio ui`
+(Phase 6). The demo path runs on mock providers; real-provider calls are opt-in via
+environment flags and a confirmed registry. See `PHASE6_REPORT.md` (and
+`PHASE1_REPORT.md`–`PHASE5_REPORT.md`) for test results, coverage, deviations,
+decisions, and known limitations.

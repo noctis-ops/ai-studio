@@ -40,6 +40,7 @@ pytestmark = pytest.mark.ffmpeg
 
 
 def test_g2_01_s8_has_no_gate_and_s9_carries_g2():
+    """T-G2-01: S8 has no gate and S9 carries G2_KEYFRAMES."""
     dag = Dag(production_specs())
     assert dag.spec("s8_keyframes").gate_after is None
     s9 = dag.spec("s9_animatic")
@@ -107,6 +108,7 @@ def test_g2_01_run_parks_on_s9_not_s8(tmp_path, monkeypatch):
 
 
 def test_ani_01_animatic_frames_audio_and_shot_map(tmp_path, monkeypatch):
+    """T-ANI-01: animatic total frames, mastered audio, and shot map match S6."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="ani-01")
         await run_to_g2(env)
@@ -148,6 +150,7 @@ def test_ani_01_animatic_frames_audio_and_shot_map(tmp_path, monkeypatch):
 
 
 def test_ani_02_keyframe_change_stales_s9_and_hits_cache(tmp_path, monkeypatch):
+    """T-ANI-02: keyframe change stales S9 and opens new G2; unchanged inputs cache-hit."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="ani-02")
         await run_to_g2(env)
@@ -185,6 +188,7 @@ def test_ani_02_keyframe_change_stales_s9_and_hits_cache(tmp_path, monkeypatch):
 
 
 def test_ani_03_panel_numbers_never_enter_stage_output(tmp_path, monkeypatch):
+    """T-ANI-03: panel mutable numbers never enter stage output or snapshot hash."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="ani-03")
         await run_to_g2(env)
@@ -234,6 +238,7 @@ def test_ani_03_panel_verdict_over_remaining_cap(tmp_path, monkeypatch):
 
 
 def test_ani_04_preview_escapes_and_uses_dir_auto(tmp_path, monkeypatch):
+    """T-ANI-04: animatic preview HTML escapes content and uses dir='auto'."""
     async def scenario() -> str:
         env = build_env(tmp_path, monkeypatch, filename="ani-04")
         await run_to_g2(env)
@@ -274,6 +279,7 @@ def test_ani_04_preview_escapes_and_uses_dir_auto(tmp_path, monkeypatch):
 
 
 def test_g2_02_s10_spends_nothing_while_g2_pending(tmp_path, monkeypatch):
+    """T-G2-02: S10 makes zero calls and zero reservations while G2 is pending."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="g2-02")
         await run_to_g2(env)
@@ -321,6 +327,7 @@ def test_g2_02_stale_g2_approval_blocks_s10(tmp_path, monkeypatch):
 
 
 def test_g2_04_legacy_s8_approval_does_not_satisfy_s9(tmp_path, monkeypatch):
+    """T-G2-04: legacy G2 approval on S8 does not satisfy S9."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="g2-04")
         await run_to_g2(env)
@@ -354,6 +361,7 @@ def test_g2_04_legacy_s8_approval_does_not_satisfy_s9(tmp_path, monkeypatch):
 
 
 def test_g2_03_reject_two_shots_repays_only_them(tmp_path, monkeypatch):
+    """T-G2-03: rejecting two shots at G2 repays only those keyframes."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="g2-03")
         await run_to_g2(env)
@@ -406,6 +414,7 @@ def test_g2_03_reject_two_shots_repays_only_them(tmp_path, monkeypatch):
 
 
 def test_g2_05_auto_approve_refused_in_final(tmp_path, monkeypatch):
+    """T-G2-05: auto-approve allowed in sandbox/draft, refused in final."""
     async def scenario() -> None:
         env = build_env(tmp_path, monkeypatch, filename="g2-05", auto_approve=True)
         service = GateService(

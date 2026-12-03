@@ -27,7 +27,15 @@ from typing import Any
 
 from studio.domain.errors import StudioError
 
-from .plan import PurgeItem, PurgePlan, build_plan, gc_plan
+from .plan import (
+    PurgeItem,
+    PurgePlan,
+    assert_gc_safe,
+    build_plan,
+    gc_plan,
+    is_cas_orphan_deletable,
+    is_scratch_deletable,
+)
 from .protect import build_protection_index
 
 LOCK_RETRIES = 3
@@ -171,16 +179,29 @@ def run_gc(
     unlink: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Remove CAS orphans, `data/tmp/**` and stale `.tmp-*` export directories."""
+    assert_gc_safe(db, settings)
     candidates = gc_plan(db, settings=settings, clock=clock)
     remove = unlink or _unlink_with_retries
     removed: dict[str, list[str]] = {key: [] for key in candidates}
     if not dry_run:
         for key, paths in candidates.items():
             for raw in paths:
+                assert_gc_safe(db, settings)
                 path = Path(raw)
-                if path.is_dir():
-                    shutil.rmtree(path, ignore_errors=True)
-                    removed[key].append(raw)
+                if key == "cas_orphan" and not is_cas_orphan_deletable(
+                    path, db, settings=settings, clock=clock
+                ):
+                    continue
+                if key == "scratch" and not is_scratch_deletable(
+                    path, db, settings=settings, clock=clock
+                ):
+                    continue
+                if key == "export_tmp":
+                    if path.is_dir():
+                        shutil.rmtree(path, ignore_errors=True)
+                        removed[key].append(raw)
+                elif not path.exists():
+                    continue
                 elif remove(path):
                     removed[key].append(raw)
         repos.audit.append(

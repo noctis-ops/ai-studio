@@ -26,13 +26,12 @@ from studio.providers.mock.image import MockImageProvider
 from studio.providers.mock.llm import MockLLMProvider
 
 
-def _ctx(episode_id=None, nonce: str = "0", allow_repay_purged: bool = False) -> CallContext:
+def _ctx(episode_id=None, nonce: str = "0") -> CallContext:
     return CallContext(
         episode_id=episode_id,
         stage_run_id=None,
         nonce=nonce,
         purpose="test",
-        allow_repay_purged=allow_repay_purged,
     )
 
 
@@ -212,19 +211,27 @@ async def test_purged_asset_turns_cache_hit_into_miss(tmp_path, monkeypatch):
     first = await gw.image("mock.image", req, _ctx(nonce="n1"))
     store.mark_purged(first.assets[0].sha256)
 
-    # Phase 5 (§M): a purged asset no longer turns the hit into a silent miss
-    # (a "free" re-pay). It fails closed, audited, and only an explicit
-    # allow_repay_purged context may spend again.
-    with pytest.raises(AssetPurged):
+    # Phase 6 (H6.2): a purged asset fails closed, audited, and only an explicit
+    # one-shot operator_actions authorization matching the cache key may spend again.
+    with pytest.raises(AssetPurged) as purged_exc:
         await gw.image("mock.image", req, _ctx(nonce="n1"))
     assert provider.submit_count == 1
     events = [row["event"] for row in db.connect().execute(
         "SELECT event FROM audit_events ORDER BY rowid").fetchall()]
     assert "cache_hit_purged" in events
 
-    third = await gw.image(
-        "mock.image", req, _ctx(nonce="n1", allow_repay_purged=True)
+    from studio.services.retention import authorize_repay
+
+    authorize_repay(
+        db,
+        clock,
+        ids,
+        cache_key=purged_exc.value.cache_key,
+        sha=purged_exc.value.sha,
+        kind=purged_exc.value.kind,
+        estimated_repay_musd=purged_exc.value.estimated_repay_musd,
     )
+    third = await gw.image("mock.image", req, _ctx(nonce="n1"))
     assert third.cache_hit is False
     assert provider.submit_count == 2
     events = [row["event"] for row in db.connect().execute(

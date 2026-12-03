@@ -63,6 +63,8 @@ _FIX_HINTS = {
     "loudness": "re-run S7b with a corrected mastering target; S12 never adds gain.",
     "true_peak": "lower the mastering true-peak target and re-run S7b.",
     "clip_peak": "lower the mastering ceiling and re-run S7b.",
+    "pts_regular": "segments have mismatched timescales or non-monotonic PTS; "
+    "rebuild with `studio render rebuild`.",
 }
 
 
@@ -211,6 +213,32 @@ async def probe_streams(path: Path) -> dict[str, Any]:
         return parsed
     except (ValueError, UnicodeDecodeError) as exc:  # pragma: no cover - defensive
         raise MediaToolError(f"unparseable ffprobe output for {path}: {exc}") from exc
+
+
+async def probe_pts_times(path: Path) -> list[float]:
+    """Return display-order video PTS timestamps (seconds) via ffprobe."""
+    stdout, _stderr = await run_ffprobe(
+        [
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "frame=pts_time,best_effort_timestamp_time",
+            "-print_format", "json",
+            str(path),
+        ],
+        timeout_s=120.0,
+    )
+    try:
+        parsed = json.loads(stdout.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise MediaToolError(f"unparseable ffprobe frame PTS for {path}: {exc}") from exc
+    frames = parsed.get("frames") or []
+    pts: list[float] = []
+    for frame in frames:
+        raw = frame.get("pts_time") or frame.get("best_effort_timestamp_time")
+        if raw is None:
+            raise MediaToolError(f"frame missing pts_time in {path}")
+        pts.append(float(raw))
+    return pts
 
 
 # --------------------------------------------------------------------------
@@ -505,6 +533,49 @@ async def run_render_qc(
                 "fail" if gap_ms > settings.assemble.av_sync.fail_ms else "pass",
                 round(gap_ms, 3),
                 settings.assemble.av_sync.fail_ms,
+            )
+        )
+
+    # 5b. PTS regularity (H6.4): fail on non-monotonic PTS or timescale step jumps;
+    # warn if max |delta - 1/fps| exceeds qc.render.pts_jitter_ms.
+    try:
+        pts_times = await probe_pts_times(path)
+    except MediaToolError as exc:
+        checks.append(RenderQcCheck("pts_regular", "fail", None, "monotonic", str(exc)))
+    else:
+        deltas = [pts_times[i + 1] - pts_times[i] for i in range(len(pts_times) - 1)]
+        non_monotonic = sum(1 for d in deltas if d <= 0.0)
+        target_s = 1.0 / fps
+        max_jitter_ms = max((abs(d - target_s) * 1000.0 for d in deltas), default=0.0)
+        warn_ms = float(getattr(cfg, "pts_jitter_ms", 0.5))
+        fail_jump_ms = 500.0 / fps
+        report.measured["pts_non_monotonic"] = non_monotonic
+        report.measured["pts_max_jitter_ms"] = round(max_jitter_ms, 6)
+        if not pts_times:
+            pts_status: CheckStatus = "fail"
+            pts_detail: str | None = "no video frames decoded"
+        elif non_monotonic > 0 or max_jitter_ms > fail_jump_ms:
+            pts_status = "fail"
+            pts_detail = (
+                f"{non_monotonic} non-monotonic step(s), max jitter {max_jitter_ms:.3f} ms"
+            )
+        elif max_jitter_ms > warn_ms:
+            pts_status = "warn"
+            pts_detail = f"max jitter {max_jitter_ms:.3f} ms exceeds {warn_ms} ms"
+        else:
+            pts_status = "pass"
+            pts_detail = None
+        checks.append(
+            RenderQcCheck(
+                "pts_regular",
+                pts_status,
+                {
+                    "frames": len(pts_times),
+                    "non_monotonic": non_monotonic,
+                    "max_jitter_ms": round(max_jitter_ms, 6),
+                },
+                {"warn_jitter_ms": warn_ms, "fail_jump_ms": round(fail_jump_ms, 3)},
+                pts_detail,
             )
         )
 
